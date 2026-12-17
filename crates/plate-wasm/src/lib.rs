@@ -102,13 +102,7 @@ impl PlateWasmEngine {
 
     /// Shows every visible node with `padding` CSS pixels around them.
     pub fn fit_scene(&mut self, padding: f32) {
-        let everything = self
-            .scene
-            .query_visible(Aabb::INFINITE)
-            .into_iter()
-            .filter_map(|id| self.scene.resolved(id))
-            .fold(Aabb::EMPTY, |all, node| all.union(node.bounds));
-        self.camera.fit_aabb(everything, padding);
+        self.camera.fit_aabb(self.scene.bounds(), padding);
     }
 
     /// Returns `[x, y, zoom]`.
@@ -150,6 +144,12 @@ impl PlateWasmEngine {
         if let Some(grid) = &mut self.renderer.grid {
             *grid = self.grid;
         }
+    }
+
+    /// Set while the user pans or zooms. Dense scenes may then be drawn from a stretched copy, which
+    /// is fast but blurry. `render` once more after clearing it.
+    pub fn set_interactive(&mut self, interactive: bool) {
+        self.renderer.set_interactive(interactive);
     }
 
     /// Adds or replaces a frame. `geometry` is `[width, height, r, g, b, a]`.

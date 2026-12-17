@@ -67,6 +67,11 @@ impl GeometryCache {
         self.epoch
     }
 
+    /// Checks if nothing is packed, not even leftovers.
+    pub fn is_empty(&self) -> bool {
+        self.slug.curves.is_empty() && self.gradients.is_empty()
+    }
+
     /// Forgets whatever changed in the scene, and consumes its dirty flags.
     pub fn sync(&mut self, scene: &mut Scene) {
         for id in scene.style_dirty() {
@@ -79,6 +84,10 @@ impl GeometryCache {
         }
         self.entries.retain(|id, _| scene.get(*id).is_some());
         scene.clear_dirty();
+        // A replaced scene leaves nothing worth keeping.
+        if self.entries.is_empty() && !self.is_empty() {
+            self.reset();
+        }
     }
 
     /// Checks if an atlas outgrew its budget or the largest texture.
@@ -95,10 +104,13 @@ impl GeometryCache {
         self.epoch += 1;
     }
 
-    /// Sets the budget from what is in use. Call after repacking what a reset dropped.
+    /// Makes room for twice of what is in use. Call after repacking what a reset dropped.
+    ///
+    /// Never shrinks, since textures do not either. Otherwise zooming out of a small part of a huge
+    /// scene would overrun the budget again and pack everything twice.
     pub fn rebudget(&mut self) {
-        self.max_slug_rows = (self.slug_rows() * 2).max(MIN_SLUG_ROWS);
-        self.max_gradient_rows = (self.gradients.height() * 2).max(MIN_GRADIENT_ROWS);
+        self.max_slug_rows = self.max_slug_rows.max(self.slug_rows() * 2);
+        self.max_gradient_rows = self.max_gradient_rows.max(self.gradients.height() * 2);
     }
 
     /// Fill outline, accurate at `scale` device pixels per local unit.
@@ -231,5 +243,10 @@ mod tests {
         assert_eq!(cache.slug.curves.len(), packed);
         cache.fill(edited, &blob(false), 1.0);
         assert!(cache.slug.curves.len() > packed);
+
+        scene.clear();
+        cache.sync(&mut scene);
+        assert!(cache.is_empty());
+        assert_eq!(cache.epoch(), 1);
     }
 }

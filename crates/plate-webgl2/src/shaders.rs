@@ -34,6 +34,12 @@ pub const SLUG: ShaderSource = ShaderSource {
     fragment: glsl!("paint.glsl", "slug.frag"),
 };
 
+/// Copies a layer to the screen.
+pub const BLIT: ShaderSource = ShaderSource {
+    vertex: glsl!("blit.vert"),
+    fragment: glsl!("blit.frag"),
+};
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -70,7 +76,7 @@ mod tests {
 
     #[test]
     fn sources_are_complete() {
-        for program in [GRID, MASK, SDF, SLUG] {
+        for program in [GRID, MASK, SDF, SLUG, BLIT] {
             for source in [program.vertex, program.fragment] {
                 assert!(source.starts_with("#version 300 es\n"));
                 assert_eq!(source.matches("#version").count(), 1);
@@ -87,6 +93,8 @@ mod tests {
 
     #[test]
     fn varyings_match_between_stages() {
+        assert_eq!(declarations(BLIT.vertex, "out "), ["vec2 v_uv;"]);
+        assert_eq!(declarations(BLIT.fragment, "in "), ["vec2 v_uv;"]);
         for program in [SDF, SLUG] {
             for (output, input) in [("out ", "in "), ("flat out ", "flat in ")] {
                 let written = declarations(program.vertex, output);

@@ -14,12 +14,33 @@ use crate::instance::{
     SlugInstance, FLAG_CHECKERBOARD, FLAG_ELLIPSE,
 };
 
-/// Extra world drawn around the viewport, as a share of its size. Panning inside it needs no
-/// rebuild.
-const MARGIN: f32 = 0.25;
-
 /// Zooming in by more than this rebuilds the list, which culls again and refines curves.
 const MAX_ZOOM_IN: f32 = 2.0;
+
+/// Nodes narrower and shorter than this many device pixels are not drawn.
+const MIN_NODE_SIZE: f32 = 0.35;
+
+/// How far the camera may move before the list is rebuilt.
+#[derive(Clone, Copy, Debug)]
+pub struct Slack {
+    /// Extra world drawn around the viewport, as a share of its size.
+    margin: f32,
+    /// Largest zoom step the same curves stay smooth for.
+    zoom_in: f32,
+}
+
+impl Slack {
+    /// For drawing to the screen. Panning and zooming a little needs no rebuild.
+    pub const LIVE: Self = Self {
+        margin: 0.25,
+        zoom_in: MAX_ZOOM_IN,
+    };
+    /// For a layer, which is drawn once and has to be exact.
+    pub const NONE: Self = Self {
+        margin: 0.0,
+        zoom_in: 1.0,
+    };
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BatchKind {
@@ -59,6 +80,7 @@ struct Built {
     version: u64,
     area: Aabb,
     scale: f32,
+    zoom_in: f32,
 }
 
 /// A scene as GPU instances, in world space. Stays valid while the camera moves a little, so
@@ -74,8 +96,6 @@ pub struct DrawList {
     pub masks: Vec<ClipMask>,
     /// Curves in all drawn paths.
     pub curve_count: u32,
-    /// World bounds of every node in the list.
-    bounds: Vec<Aabb>,
     clip_of_frame: HashMap<NodeId, usize>,
     built: Option<Built>,
 }
@@ -84,17 +104,24 @@ impl DrawList {
     /// Brings the list up to date. Returns whether the instances changed.
     ///
     /// Always pass the same scene. A different one is only noticed if its version differs.
-    pub fn update(&mut self, scene: &mut Scene, camera: &Camera, max_texture_size: u32) -> bool {
+    pub fn update(
+        &mut self,
+        scene: &mut Scene,
+        camera: &Camera,
+        slack: Slack,
+        max_texture_size: u32,
+    ) -> bool {
         let view = camera.visible_world_aabb();
         let next = Built {
             version: scene.version(),
-            area: view.expand(view.width().max(view.height()) * MARGIN),
+            area: view.expand(view.width().max(view.height()) * slack.margin),
             scale: camera.pixel_scale(),
+            zoom_in: slack.zoom_in,
         };
         if let Some(built) = self.built {
             if built.version == next.version
-                && contains(built.area, view)
-                && next.scale <= built.scale * MAX_ZOOM_IN
+                && built.area.contains(view)
+                && next.scale <= built.scale * built.zoom_in.min(slack.zoom_in)
             {
                 return false;
             }
@@ -103,20 +130,18 @@ impl DrawList {
         if self.built.map(|built| built.version) != Some(next.version) {
             self.cache.sync(scene);
         }
+        let was_empty = self.cache.is_empty();
         self.build(scene, &next);
         if self.cache.is_over_budget(max_texture_size) {
-            self.cache.reset();
-            self.build(scene, &next);
+            // An atlas that started out empty has nothing to throw out.
+            if !was_empty {
+                self.cache.reset();
+                self.build(scene, &next);
+            }
             self.cache.rebudget();
         }
         self.built = Some(next);
         true
-    }
-
-    /// Nodes in the list that touch `view`.
-    pub fn count_visible(&self, view: Aabb) -> u32 {
-        let visible = self.bounds.iter().filter(|bounds| bounds.intersects(view));
-        visible.count() as u32
     }
 
     fn build(&mut self, scene: &Scene, next: &Built) {
@@ -130,7 +155,6 @@ impl DrawList {
             masks: 0..0,
         });
         self.clip_of_frame.clear();
-        self.bounds.clear();
         self.curve_count = 0;
 
         for id in scene.query_visible(next.area) {
@@ -140,8 +164,12 @@ impl DrawList {
             if resolved.opacity <= 0.0 || resolved.world.inverse().is_none() {
                 continue;
             }
-            self.bounds.push(resolved.bounds);
-            self.push_node(scene, resolved, node, next.scale);
+            let size = resolved.bounds.width().max(resolved.bounds.height());
+            let is_speck = size * next.scale < MIN_NODE_SIZE;
+            if is_speck && !matches!(node.shape, Shape::Frame { .. }) {
+                continue;
+            }
+            self.push_node(scene, resolved, node, next.scale * next.zoom_in);
         }
     }
 
@@ -150,7 +178,7 @@ impl DrawList {
         scene: &Scene,
         resolved: &ResolvedNode,
         node: &SceneNode,
-        pixel_scale: f32,
+        max_scale: f32,
     ) {
         let fill = node.fill.as_ref();
         let stroke = node
@@ -159,7 +187,7 @@ impl DrawList {
             .filter(|stroke| stroke.width.is_finite() && stroke.width > 0.0);
         let primitive = match &node.shape {
             Shape::Path(path) => {
-                self.push_path(scene, resolved, path, fill, stroke, pixel_scale);
+                self.push_path(scene, resolved, path, fill, stroke, max_scale);
                 return;
             }
             Shape::Rect {
@@ -255,11 +283,11 @@ impl DrawList {
         path: &PathData,
         fill: Option<&Paint>,
         stroke: Option<&Stroke>,
-        pixel_scale: f32,
+        max_scale: f32,
     ) {
         let (id, world) = (resolved.id, &resolved.world);
         let stretch = world.a.hypot(world.b).max(world.c.hypot(world.d));
-        let scale = stretch * pixel_scale * MAX_ZOOM_IN;
+        let scale = stretch * max_scale;
 
         // Open paths have no inside, so their strokes are always centered and never masked.
         let position = match stroke {
@@ -330,9 +358,11 @@ impl DrawList {
         if let Some(frame) = resolved.clip {
             let index = self.clip(scene, frame);
             let Clip { scissor, masks } = &self.clips[index];
-            // Most children sit well inside their frame. Not clipping them keeps batches together.
+            // Children well inside their frame look the same either way, so they join whichever
+            // batch came before them.
+            let is_active = self.batches.last().is_some_and(|last| last.clip == index);
             let world_bounds = resolved.world.transform_aabb(local_bounds);
-            if !masks.is_empty() || !contains(*scissor, world_bounds) {
+            if is_active || !masks.is_empty() || !scissor.contains(world_bounds) {
                 clip = index;
             }
         }
@@ -420,10 +450,6 @@ fn is_axis_aligned(transform: &Affine2D) -> bool {
     straight.min(turned) <= straight.max(turned) * 1e-6
 }
 
-fn contains(outer: Aabb, inner: Aabb) -> bool {
-    outer.contains_point(inner.min) && outer.contains_point(inner.max)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -481,7 +507,7 @@ mod tests {
 
     fn built(scene: &mut Scene) -> DrawList {
         let mut list = DrawList::default();
-        assert!(list.update(scene, &camera(), LIMIT));
+        assert!(list.update(scene, &camera(), Slack::LIVE, LIMIT));
         list
     }
 
@@ -515,7 +541,6 @@ mod tests {
         );
         assert_eq!((list.sdf.len(), list.slug.len()), (4, 2));
         assert_eq!(list.curve_count, 6);
-        assert_eq!(list.count_visible(camera().visible_world_aabb()), 6);
     }
 
     #[test]
@@ -535,6 +560,48 @@ mod tests {
         let area = Aabb::from_xywh(200.0, 100.0, 100.0, 100.0);
         assert_eq!(list.clips[1].scissor, area);
         assert!(list.clips[1].masks.is_empty());
+    }
+
+    #[test]
+    fn children_inside_and_across_the_frame_edge_share_a_batch() {
+        let mut scene = Scene::new();
+        let parent = scene.insert(frame(Affine2D::identity()));
+        for i in 0..20u8 {
+            let x = if i % 2 == 0 { 95.0 } else { 10.0 };
+            scene.insert(SceneNode {
+                parent: Some(parent),
+                ..rect(x, f32::from(i))
+            });
+        }
+        // Not a child, so it must not end up clipped.
+        scene.insert(rect(95.0, 0.0));
+        let list = built(&mut scene);
+        let batches: Vec<_> = list.batches.iter().map(|b| (b.clip, b.count)).collect();
+        assert_eq!(batches, [(0, 1), (1, 20), (0, 1)]);
+    }
+
+    #[test]
+    fn specks_appear_once_zoomed_in() {
+        let mut scene = Scene::new();
+        scene.insert(rect(0.0, 0.0));
+        // Frames and shapes that are long enough always stay.
+        scene.insert(SceneNode {
+            transform: Affine2D::scale(1.0, 20.0),
+            ..rect(0.0, 0.0)
+        });
+        scene.insert(frame(Affine2D::scale(0.1, 0.1)));
+        let mut list = DrawList::default();
+        let mut camera = camera();
+        for (zoom, drawn) in [(0.03, 2), (0.04, 2), (0.07, 3)] {
+            camera.zoom = zoom;
+            list.update(&mut scene, &camera, Slack::LIVE, LIMIT);
+            assert_eq!(list.sdf.len(), drawn, "{zoom}");
+        }
+        // Layers have no slack, and their lists cannot be stretched later either.
+        for slack in [Slack::NONE, Slack::LIVE] {
+            camera.zoom *= 1.1;
+            assert!(list.update(&mut scene, &camera, slack, LIMIT));
+        }
     }
 
     #[test]
@@ -565,22 +632,21 @@ mod tests {
         scene.insert(rect(1100.0, 0.0));
         let mut list = built(&mut scene);
         let mut camera = camera();
-        // The second node is inside the margin, so it is drawn but not reported as visible.
+        // The second node is inside the margin.
         assert_eq!(list.sdf.len(), 2);
-        assert_eq!(list.count_visible(camera.visible_world_aabb()), 1);
 
         camera.pan_screen(-100.0, 50.0);
         camera.zoom_at_screen(1.9, 500.0, 500.0);
-        assert!(!list.update(&mut scene, &camera, LIMIT));
+        assert!(!list.update(&mut scene, &camera, Slack::LIVE, LIMIT));
         camera.zoom_at_screen(1.1, 500.0, 500.0);
-        assert!(list.update(&mut scene, &camera, LIMIT));
+        assert!(list.update(&mut scene, &camera, Slack::LIVE, LIMIT));
         camera.pan_screen(5000.0, 0.0);
-        assert!(list.update(&mut scene, &camera, LIMIT));
+        assert!(list.update(&mut scene, &camera, Slack::LIVE, LIMIT));
         assert!(list.sdf.is_empty());
 
-        assert!(!list.update(&mut scene, &camera, LIMIT));
+        assert!(!list.update(&mut scene, &camera, Slack::LIVE, LIMIT));
         scene.set_transform(id, Affine2D::translate(5.0, 5.0));
-        assert!(list.update(&mut scene, &camera, LIMIT));
+        assert!(list.update(&mut scene, &camera, Slack::LIVE, LIMIT));
     }
 
     #[test]
@@ -642,7 +708,7 @@ mod tests {
                 transform: Affine2D::identity(),
             });
             scene.update(id, |node| node.fill = Some(paint));
-            list.update(&mut scene, &camera(), row_limit);
+            list.update(&mut scene, &camera(), Slack::LIVE, row_limit);
         }
         assert_eq!(list.cache.epoch(), 1);
         assert!(list.cache.gradients.height() < row_limit);

@@ -14,19 +14,11 @@ pub struct SpatialIndex {
 #[derive(Clone, Copy, Debug)]
 struct BvhNode {
     bounds: Aabb,
-    kind: NodeKind,
-}
-
-#[derive(Clone, Copy, Debug)]
-enum NodeKind {
-    Leaf {
-        start: usize,
-        end: usize,
-    },
-    /// The left child directly follows its parent.
-    Branch {
-        right: usize,
-    },
+    /// Range of `items` below this node.
+    start: usize,
+    end: usize,
+    /// Right child of a branch. The left one directly follows its parent.
+    right: Option<usize>,
 }
 
 impl SpatialIndex {
@@ -48,29 +40,59 @@ impl SpatialIndex {
         }
     }
 
+    /// Union of all boxes.
+    pub fn extent(&self) -> Aabb {
+        self.nodes.first().map_or(Aabb::EMPTY, |root| root.bounds)
+    }
+
+    /// Number of boxes touching `area`. Much cheaper than a query when most of them are inside.
+    pub fn count(&self, area: Aabb) -> usize {
+        let mut count = 0;
+        self.visit(area, |node| {
+            let is_inside = area.contains(node.bounds);
+            if is_inside {
+                count += node.end - node.start;
+            } else if node.right.is_none() {
+                count += self.touching(node, area).count();
+            }
+            !is_inside
+        });
+        count
+    }
+
     /// Indices of boxes touching `area`, in ascending order.
     pub fn query(&self, area: Aabb) -> Vec<u32> {
         let mut found = Vec::new();
+        self.visit(area, |node| {
+            if node.right.is_none() {
+                found.extend(self.touching(node, area));
+            }
+            true
+        });
+        found.sort_unstable();
+        found
+    }
+
+    /// Walks every node touching `area`, going below those where `enter` returns true.
+    fn visit(&self, area: Aabb, mut enter: impl FnMut(&BvhNode) -> bool) {
         let mut stack = Vec::new();
         if !self.nodes.is_empty() {
             stack.push(0);
         }
         while let Some(index) = stack.pop() {
             let node = &self.nodes[index];
-            if !node.bounds.intersects(area) {
+            if !node.bounds.intersects(area) || !enter(node) {
                 continue;
             }
-            match node.kind {
-                NodeKind::Branch { right } => stack.extend([right, index + 1]),
-                NodeKind::Leaf { start, end } => found.extend(
-                    self.items[start..end]
-                        .iter()
-                        .filter(|item| self.bounds[**item as usize].intersects(area)),
-                ),
+            if let Some(right) = node.right {
+                stack.extend([right, index + 1]);
             }
         }
-        found.sort_unstable();
-        found
+    }
+
+    fn touching(&self, leaf: &BvhNode, area: Aabb) -> impl Iterator<Item = u32> + '_ {
+        let items = self.items[leaf.start..leaf.end].iter().copied();
+        items.filter(move |item| self.bounds[*item as usize].intersects(area))
     }
 }
 
@@ -82,10 +104,9 @@ fn build_node(nodes: &mut Vec<BvhNode>, items: &mut [u32], start: usize, bounds:
     let index = nodes.len();
     nodes.push(BvhNode {
         bounds: total,
-        kind: NodeKind::Leaf {
-            start,
-            end: start + items.len(),
-        },
+        start,
+        end: start + items.len(),
+        right: None,
     });
     if items.len() <= LEAF_SIZE {
         return;
@@ -102,7 +123,7 @@ fn build_node(nodes: &mut Vec<BvhNode>, items: &mut [u32], start: usize, bounds:
 
     let (left, right) = items.split_at_mut(middle);
     build_node(nodes, left, start, bounds);
-    nodes[index].kind = NodeKind::Branch { right: nodes.len() };
+    nodes[index].right = Some(nodes.len());
     build_node(nodes, right, start + middle, bounds);
 }
 
@@ -133,7 +154,10 @@ mod tests {
                 .map(|(i, _)| i)
                 .collect();
             assert_eq!(index.query(area), expected);
+            assert_eq!(index.count(area), expected.len());
         }
+        let extent = boxes.iter().fold(Aabb::EMPTY, |all, b| all.union(*b));
+        assert_eq!(index.extent(), extent);
         assert!(SpatialIndex::default().query(Aabb::INFINITE).is_empty());
     }
 }

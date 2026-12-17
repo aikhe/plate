@@ -265,6 +265,16 @@ impl Scene {
         self.candidates(view).map(|node| node.id).collect()
     }
 
+    /// Number of nodes [`Scene::query_visible`] would return.
+    pub fn count_visible(&self, view: Aabb) -> usize {
+        self.layout().index.count(view)
+    }
+
+    /// World bounds of all visible nodes.
+    pub fn bounds(&self) -> Aabb {
+        self.layout().index.extent()
+    }
+
     /// Topmost visible node with painted pixels at a world point. Nodes without fill or stroke are
     /// skipped, except frames, which always count as solid.
     pub fn hit_test(&self, world_point: Vec2) -> Option<NodeId> {

@@ -82,6 +82,11 @@ impl Aabb {
             && point.y <= self.max.y
     }
 
+    /// Checks if `other` is entirely inside. Touching edges count. Never true for an empty box.
+    pub fn contains(self, other: Self) -> bool {
+        self.contains_point(other.min) && self.contains_point(other.max)
+    }
+
     /// Width, or zero when empty.
     pub fn width(self) -> f32 {
         (self.max.x - self.min.x).max(0.0)
