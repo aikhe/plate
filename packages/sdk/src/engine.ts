@@ -120,6 +120,15 @@ export class PlateEngine {
     this.#engine.set_grid_lines(lines);
   }
 
+  /**
+   * Turn on while the user pans or zooms. Very dense scenes may then be drawn from a stretched
+   * copy, which keeps frames smooth but is blurry. Turn off and `render` once more when the camera
+   * rests. Scenes with fewer shapes are always sharp.
+   */
+  setInteractive(interactive: boolean): void {
+    this.#engine.set_interactive(interactive);
+  }
+
   /** Adds or replaces a frame. */
   upsertFrame(id: NodeId, options: FrameOptions): void {
     this.batch((batch) => batch.upsertFrame(id, options));

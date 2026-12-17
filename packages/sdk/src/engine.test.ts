@@ -8,6 +8,8 @@ import type { PathData } from './types.js';
 class FakeWebGl {
   isLost = false;
   programCount = 0;
+  /** `FRAMEBUFFER_COMPLETE` */
+  framebufferStatus = 0x8cd5;
 }
 
 /** Answers every WebGL call with something truthy, unless `FakeWebGl` defines it. */
@@ -17,6 +19,7 @@ const createContext = () => {
     get: (target, key) => {
       if (key === 'isContextLost') return () => target.isLost;
       if (key === 'getParameter') return () => 4096;
+      if (key === 'checkFramebufferStatus') return () => target.framebufferStatus;
       if (key === 'createProgram') return () => ({ id: ++target.programCount });
       if (key === 'drawingBufferWidth' || key === 'drawingBufferHeight') return 100;
       return () => ({});
@@ -90,6 +93,40 @@ describe('PlateEngine', () => {
     engine.clear();
     expect(engine.nodeCount()).toBe(0);
     engine.dispose();
+  });
+
+  describe('with a dense scene', () => {
+    const createDense = async () => {
+      const { canvas, state } = createCanvas();
+      const engine = await createPlateEngine(canvas, { dpr: 1 });
+      engine.batch((batch) => {
+        for (let id = 1; id <= 2000; id++) {
+          const transform = [1, 0, 0, 1, (id % 50) * 10, Math.floor(id / 50) * 10] as const;
+          batch.upsertEllipse(id, { rx: 5, ry: 5, transform, fill: '#000' });
+        }
+      });
+      return { engine, state };
+    };
+
+    test('copies a layer while the camera moves', async () => {
+      const { engine } = await createDense();
+      // One call fills the layer, another one copies it.
+      expect(engine.render().drawCalls).toBe(2);
+      engine.panScreen(-300, 40);
+      expect(engine.render()).toMatchObject({ drawCalls: 1, gpuUploads: 0 });
+
+      engine.setInteractive(true);
+      engine.zoomAtScreen(1.2, 0, 0);
+      expect(engine.render()).toMatchObject({ drawCalls: 1, gpuUploads: 0 });
+      engine.dispose();
+    });
+
+    test('draws shapes directly when there is no layer', async () => {
+      const { engine, state } = await createDense();
+      state.framebufferStatus = 0;
+      expect(engine.render()).toMatchObject({ drawCalls: 1, visibleNodes: 2000 });
+      engine.dispose();
+    });
   });
 
   test('applies all of a batch or nothing', async () => {

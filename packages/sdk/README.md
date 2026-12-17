@@ -90,6 +90,24 @@ window.addEventListener('resize', () => {
 });
 ```
 
+Scenes with thousands of visible shapes are drawn into a texture once and copied from there, so panning stays cheap. To keep zooming just as smooth, tell the engine when the camera is moving:
+
+```ts
+let settleTimer = 0;
+
+canvas.addEventListener('wheel', (event) => {
+  engine.setInteractive(true); // may stretch the copy instead of redrawing it
+  engine.zoomAtScreen(Math.exp(-event.deltaY * 0.0015), event.offsetX, event.offsetY);
+  engine.render();
+
+  clearTimeout(settleTimer);
+  settleTimer = setTimeout(() => {
+    engine.setInteractive(false);
+    engine.render(); // sharp again
+  }, 140);
+});
+```
+
 A lost WebGL context restores itself and redraws.
 
 ## Loading the WASM file
