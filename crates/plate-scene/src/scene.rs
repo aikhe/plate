@@ -1,6 +1,7 @@
-use std::cell::OnceCell;
+use std::cell::{OnceCell, RefCell};
 use std::cmp::Reverse;
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::ops::Range;
 
 use plate_math::{Aabb, Affine2D, Vec2};
 
@@ -18,8 +19,24 @@ pub struct Scene {
     next_id: u64,
     next_order: u64,
     version: u64,
-    /// Rebuilt on the first query after an edit that affects layout.
+    structure_version: u64,
+    /// Nodes edited since the last [`Scene::clear_dirty`].
+    changes: BTreeMap<NodeId, Change>,
+    /// Built on the first query after the tree or its order changed.
     layout: OnceCell<Layout>,
+    /// Where the layout goes after any other edit, until the next query brings it up to date.
+    outdated: RefCell<Option<Layout>>,
+}
+
+/// The most drastic edit of a node since the last [`Scene::clear_dirty`], mildest first.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Change {
+    /// Only its transform.
+    Moved,
+    /// Anything that leaves the outline alone, such as paints and opacity.
+    Style,
+    /// Its outline, or the node is new.
+    Geometry,
 }
 
 #[derive(Clone, Debug)]
@@ -27,16 +44,19 @@ struct Entry {
     node: SceneNode,
     local_bounds: Aabb,
     order: u64,
-    geometry_dirty: bool,
-    style_dirty: bool,
 }
 
 /// Visible nodes in draw order, with inherited state applied.
 #[derive(Clone, Debug)]
 struct Layout {
+    /// Every node directly precedes its descendants.
     nodes: Vec<ResolvedNode>,
+    /// What each of `nodes` was resolved from.
+    sources: Vec<Source>,
     slots: HashMap<NodeId, usize>,
     index: SpatialIndex,
+    /// Slots of edited nodes, whose subtrees have to be resolved again.
+    stale: BTreeSet<usize>,
 }
 
 /// A visible node with everything it inherits from its ancestors.
@@ -53,6 +73,20 @@ pub struct ResolvedNode {
     pub clip: Option<NodeId>,
 }
 
+/// A node's own share of its resolved state.
+#[derive(Clone, Copy, Debug)]
+struct Source {
+    /// Slot of the parent.
+    parent: Option<usize>,
+    transform: Affine2D,
+    opacity: f32,
+    bounds: Aabb,
+    /// Local area that a clipping frame leaves to its children.
+    clip: Option<Aabb>,
+    /// World area that all clipping frames leave to the children.
+    clip_bounds: Aabb,
+}
+
 /// What a node passes down to its children.
 #[derive(Clone, Copy)]
 struct Inherited {
@@ -60,6 +94,105 @@ struct Inherited {
     opacity: f32,
     clip: Option<NodeId>,
     clip_bounds: Aabb,
+}
+
+impl Inherited {
+    const ROOT: Self = Self {
+        world: Affine2D::identity(),
+        opacity: 1.0,
+        clip: None,
+        clip_bounds: Aabb::INFINITE,
+    };
+}
+
+impl Source {
+    fn new(entry: &Entry, parent: Option<usize>) -> Self {
+        let node = &entry.node;
+        Self {
+            parent,
+            transform: node.transform,
+            opacity: node.opacity,
+            bounds: entry.local_bounds,
+            clip: matches!(node.shape, Shape::Frame { clip: true, .. })
+                .then(|| node.shape.bounds()),
+            clip_bounds: Aabb::INFINITE,
+        }
+    }
+
+    fn resolve(&self, id: NodeId, parent: &Inherited) -> (ResolvedNode, Inherited) {
+        let world = parent.world * self.transform;
+        let opacity = parent.opacity * self.opacity;
+        let node = ResolvedNode {
+            id,
+            world,
+            opacity,
+            bounds: world
+                .transform_aabb(self.bounds)
+                .intersection(parent.clip_bounds),
+            clip: parent.clip,
+        };
+        let mut passed = Inherited {
+            world,
+            opacity,
+            ..*parent
+        };
+        if let Some(area) = self.clip {
+            passed.clip = Some(id);
+            passed.clip_bounds = world.transform_aabb(area).intersection(parent.clip_bounds);
+        }
+        (node, passed)
+    }
+}
+
+impl Layout {
+    /// What the node in a slot passes down, or what roots start with.
+    fn inherited(&self, parent: Option<usize>) -> Inherited {
+        let Some(slot) = parent else {
+            return Inherited::ROOT;
+        };
+        let (node, source) = (&self.nodes[slot], &self.sources[slot]);
+        Inherited {
+            world: node.world,
+            opacity: node.opacity,
+            clip: source.clip.map_or(node.clip, |_| Some(node.id)),
+            clip_bounds: source.clip_bounds,
+        }
+    }
+
+    /// Slots of a node and all of its descendants.
+    fn subtree(&self, slot: usize) -> Range<usize> {
+        let below = &self.sources[slot + 1..];
+        let count = below
+            .iter()
+            .take_while(|source| source.parent.is_some_and(|parent| parent >= slot))
+            .count();
+        slot..slot + 1 + count
+    }
+
+    /// Resolves the subtrees of all edited nodes again.
+    fn refresh(&mut self) {
+        let mut end = 0;
+        for slot in std::mem::take(&mut self.stale) {
+            // Skips nodes below one that was just refreshed.
+            if slot >= end {
+                end = self.refresh_subtree(slot);
+            }
+        }
+    }
+
+    /// Returns the slot after the last descendant.
+    fn refresh_subtree(&mut self, slot: usize) -> usize {
+        let slots = self.subtree(slot);
+        for slot in slots.clone() {
+            let inherited = self.inherited(self.sources[slot].parent);
+            let (node, passed) = self.sources[slot].resolve(self.nodes[slot].id, &inherited);
+            self.nodes[slot] = node;
+            self.sources[slot].clip_bounds = passed.clip_bounds;
+        }
+        let bounds = self.nodes[slots.clone()].iter().map(|node| node.bounds);
+        self.index.update(slots.start, bounds);
+        slots.end
+    }
 }
 
 impl Default for Scene {
@@ -70,7 +203,10 @@ impl Default for Scene {
             next_id: 1,
             next_order: 0,
             version: 0,
+            structure_version: 0,
+            changes: BTreeMap::new(),
             layout: OnceCell::new(),
+            outdated: RefCell::default(),
         }
     }
 }
@@ -105,13 +241,12 @@ impl Scene {
                     local_bounds: node.local_bounds(),
                     node,
                     order: self.next_order,
-                    geometry_dirty: true,
-                    style_dirty: true,
                 },
             );
             self.next_id = self.next_id.max(id.0.saturating_add(1));
             self.next_order += 1;
-            self.touch(true);
+            self.touch(id, Change::Geometry);
+            self.restructure();
             return true;
         };
 
@@ -121,12 +256,17 @@ impl Scene {
         }
         let outline_changed =
             old.shape != node.shape || !same_outline(old.stroke.as_ref(), node.stroke.as_ref());
-        let layout_changed = outline_changed
-            || old.parent != node.parent
-            || old.z_order != node.z_order
-            || old.transform != node.transform
-            || old.visible != node.visible
-            || old.opacity != node.opacity;
+        let structure_changed =
+            old.parent != node.parent || old.z_order != node.z_order || old.visible != node.visible;
+        let style_changed =
+            old.opacity != node.opacity || old.fill != node.fill || old.stroke != node.stroke;
+        let change = if outline_changed {
+            Change::Geometry
+        } else if style_changed || structure_changed {
+            Change::Style
+        } else {
+            Change::Moved
+        };
 
         if old.parent != node.parent {
             if let Some(parent) = old.parent {
@@ -138,11 +278,14 @@ impl Scene {
         }
         if outline_changed {
             entry.local_bounds = node.local_bounds();
-            entry.geometry_dirty = true;
         }
-        entry.style_dirty = true;
         entry.node = node;
-        self.touch(layout_changed);
+        self.touch(id, change);
+        if structure_changed {
+            self.restructure();
+        } else {
+            self.outdate(id);
+        }
         true
     }
 
@@ -156,7 +299,7 @@ impl Scene {
         self.upsert(id, node)
     }
 
-    /// Moves a node. Returns whether anything changed.
+    /// Moves a node. Returns whether anything changed. The next query only updates its subtree.
     pub fn set_transform(&mut self, id: NodeId, transform: Affine2D) -> bool {
         let Some(entry) = self.entries.get_mut(&id) else {
             return false;
@@ -165,8 +308,8 @@ impl Scene {
             return false;
         }
         entry.node.transform = transform;
-        entry.style_dirty = true;
-        self.touch(true);
+        self.touch(id, Change::Moved);
+        self.outdate(id);
         true
     }
 
@@ -180,12 +323,14 @@ impl Scene {
             let Some(entry) = self.entries.remove(&id) else {
                 continue;
             };
+            self.changes.remove(&id);
             if let Some(parent) = entry.node.parent {
                 self.edges.remove(&(parent, id));
             }
             pending.extend(self.children(id));
         }
-        self.touch(true);
+        self.version += 1;
+        self.restructure();
         true
     }
 
@@ -196,7 +341,9 @@ impl Scene {
         }
         self.entries.clear();
         self.edges.clear();
-        self.touch(true);
+        self.changes.clear();
+        self.version += 1;
+        self.restructure();
     }
 
     pub fn get(&self, id: NodeId) -> Option<&SceneNode> {
@@ -228,30 +375,34 @@ impl Scene {
         self.version
     }
 
+    /// Increases only when nodes are added, removed, shown, hidden, reordered, or reparented.
+    pub fn structure_version(&self) -> u64 {
+        self.structure_version
+    }
+
+    /// Nodes edited since the last [`Scene::clear_dirty`], in ID order.
+    /// Descendants are not listed when only an ancestor changed.
+    pub fn changes(&self) -> impl Iterator<Item = (NodeId, Change)> + '_ {
+        self.changes.iter().map(|(id, change)| (*id, *change))
+    }
+
     /// Nodes whose outline changed and needs repacking: the shape, or the stroke's width,
     /// position, join, cap, or miter limit.
     pub fn geometry_dirty(&self) -> impl Iterator<Item = NodeId> + '_ {
-        self.entries
-            .values()
-            .filter(|entry| entry.geometry_dirty)
-            .map(|entry| entry.node.id)
+        self.changes()
+            .filter(|(_, change)| *change == Change::Geometry)
+            .map(|(id, _)| id)
     }
 
     /// Nodes with any change at all, including new nodes and geometry changes.
     /// Descendants are not listed when only an ancestor changed.
     pub fn style_dirty(&self) -> impl Iterator<Item = NodeId> + '_ {
-        self.entries
-            .values()
-            .filter(|entry| entry.style_dirty)
-            .map(|entry| entry.node.id)
+        self.changes().map(|(id, _)| id)
     }
 
     /// Marks every node as consumed by the renderer.
     pub fn clear_dirty(&mut self) {
-        for entry in self.entries.values_mut() {
-            entry.geometry_dirty = false;
-            entry.style_dirty = false;
-        }
+        self.changes.clear();
     }
 
     /// Inherited state of a node, or `None` when it is hidden or missing.
@@ -260,9 +411,47 @@ impl Scene {
         layout.slots.get(&id).map(|slot| &layout.nodes[*slot])
     }
 
+    /// Local space to world space. Unlike [`Scene::resolved`], this stays fast after moving a node
+    /// with many descendants, and includes hidden nodes. Must not be used on parent cycles.
+    pub fn world_transform(&self, id: NodeId) -> Option<Affine2D> {
+        let node = self.get(id)?;
+        let parent = node.parent.and_then(|parent| self.world_transform(parent));
+        Some(parent.unwrap_or_default() * node.transform)
+    }
+
+    /// Position of a node among all visible ones, lowest first. `None` when it is hidden or missing.
+    pub fn draw_index(&self, id: NodeId) -> Option<usize> {
+        self.layout().slots.get(&id).copied()
+    }
+
+    /// A visible node and its descendants in draw order, resolved as if nothing above them clipped.
+    pub fn resolve_unclipped(&self, id: NodeId) -> Vec<ResolvedNode> {
+        let layout = self.layout();
+        let Some(&top) = layout.slots.get(&id) else {
+            return Vec::new();
+        };
+        let above = Inherited {
+            clip: None,
+            clip_bounds: Aabb::INFINITE,
+            ..layout.inherited(layout.sources[top].parent)
+        };
+        let slots = layout.subtree(top);
+        let mut passed_down: Vec<Inherited> = Vec::with_capacity(slots.len());
+        slots
+            .map(|slot| {
+                let source = &layout.sources[slot];
+                let parent = source.parent.filter(|parent| *parent >= top);
+                let inherited = parent.map_or(above, |parent| passed_down[parent - top]);
+                let (node, passed) = source.resolve(layout.nodes[slot].id, &inherited);
+                passed_down.push(passed);
+                node
+            })
+            .collect()
+    }
+
     /// Visible nodes touching `view`, in draw order.
     pub fn query_visible(&self, view: Aabb) -> Vec<NodeId> {
-        self.candidates(view).map(|node| node.id).collect()
+        self.resolved_in(view).map(|node| node.id).collect()
     }
 
     /// Number of nodes [`Scene::query_visible`] would return.
@@ -278,7 +467,7 @@ impl Scene {
     /// Topmost visible node with painted pixels at a world point. Nodes without fill or stroke are
     /// skipped, except frames, which always count as solid.
     pub fn hit_test(&self, world_point: Vec2) -> Option<NodeId> {
-        self.candidates(Aabb::from_points([world_point]))
+        self.resolved_in(Aabb::from_points([world_point]))
             .rev()
             .find(|node| {
                 node.world.inverse().is_some_and(|inverse| {
@@ -293,7 +482,7 @@ impl Scene {
     /// Visible nodes touching a marquee, in draw order. Tests each node's own oriented box, so
     /// empty corners around rotated shapes are not selected.
     pub fn query_rect(&self, world_rect: Aabb) -> Vec<NodeId> {
-        self.candidates(world_rect)
+        self.resolved_in(world_rect)
             .filter(|node| {
                 node.world.inverse().is_none_or(|inverse| {
                     inverse
@@ -306,7 +495,7 @@ impl Scene {
     }
 
     /// Visible nodes whose world bounds touch `area`, in draw order.
-    fn candidates(&self, area: Aabb) -> impl DoubleEndedIterator<Item = &ResolvedNode> {
+    pub fn resolved_in(&self, area: Aabb) -> impl DoubleEndedIterator<Item = &ResolvedNode> {
         let layout = self.layout();
         layout
             .index
@@ -325,15 +514,44 @@ impl Scene {
         })
     }
 
-    fn touch(&mut self, layout_changed: bool) {
+    /// Records an edit.
+    fn touch(&mut self, id: NodeId, change: Change) {
         self.version += 1;
-        if layout_changed {
-            self.layout.take();
+        let recorded = self.changes.entry(id).or_insert(change);
+        *recorded = change.max(*recorded);
+    }
+
+    /// Drops the layout after the tree or its order changed.
+    fn restructure(&mut self) {
+        self.structure_version += 1;
+        self.layout.take();
+        self.outdated.take();
+    }
+
+    /// Keeps the layout for later after an edit that kept the node's place in the tree.
+    fn outdate(&mut self, id: NodeId) {
+        let outdated = self.outdated.get_mut();
+        if let Some(layout) = self.layout.take() {
+            *outdated = Some(layout);
+        }
+        let Some(layout) = outdated else {
+            return;
+        };
+        // Hidden nodes have no slot.
+        if let Some(&slot) = layout.slots.get(&id) {
+            layout.sources[slot] = Source::new(&self.entries[&id], layout.sources[slot].parent);
+            layout.stale.insert(slot);
         }
     }
 
     fn layout(&self) -> &Layout {
-        self.layout.get_or_init(|| self.build_layout())
+        self.layout.get_or_init(|| match self.outdated.take() {
+            Some(mut layout) => {
+                layout.refresh();
+                layout
+            }
+            None => self.build_layout(),
+        })
     }
 
     /// Walks the tree from its roots. Parent cycles have no root, so they are never drawn.
@@ -353,51 +571,34 @@ impl Scene {
             .collect();
         sort(&mut roots);
 
-        let root = Inherited {
-            world: Affine2D::identity(),
-            opacity: 1.0,
-            clip: None,
-            clip_bounds: Aabb::INFINITE,
-        };
-        let mut stack: Vec<(&Entry, Inherited)> =
-            roots.into_iter().map(|entry| (entry, root)).collect();
+        let mut stack: Vec<(&Entry, Option<usize>, Inherited)> = roots
+            .into_iter()
+            .map(|entry| (entry, None, Inherited::ROOT))
+            .collect();
         let mut nodes = Vec::with_capacity(self.entries.len());
+        let mut sources = Vec::with_capacity(self.entries.len());
 
-        while let Some((entry, parent)) = stack.pop() {
-            let node = &entry.node;
-            if !node.visible {
+        while let Some((entry, parent, inherited)) = stack.pop() {
+            if !entry.node.visible {
                 continue;
             }
-            let world = parent.world * node.transform;
-            let opacity = parent.opacity * node.opacity;
-            nodes.push(ResolvedNode {
-                id: node.id,
-                world,
-                opacity,
-                bounds: world
-                    .transform_aabb(entry.local_bounds)
-                    .intersection(parent.clip_bounds),
-                clip: parent.clip,
+            let id = entry.node.id;
+            let source = Source::new(entry, parent);
+            let (node, passed) = source.resolve(id, &inherited);
+            let slot = nodes.len();
+            nodes.push(node);
+            sources.push(Source {
+                clip_bounds: passed.clip_bounds,
+                ..source
             });
 
             let mut children: Vec<&Entry> = self
-                .children(node.id)
+                .children(id)
                 .filter_map(|child| self.entries.get(&child))
                 .collect();
             sort(&mut children);
-
-            let mut inherited = Inherited {
-                world,
-                opacity,
-                ..parent
-            };
-            if matches!(node.shape, Shape::Frame { clip: true, .. }) {
-                inherited.clip = Some(node.id);
-                inherited.clip_bounds = world
-                    .transform_aabb(node.shape.bounds())
-                    .intersection(parent.clip_bounds);
-            }
-            stack.extend(children.into_iter().map(|entry| (entry, inherited)));
+            let children = children.into_iter();
+            stack.extend(children.map(|entry| (entry, Some(slot), passed)));
         }
 
         Layout {
@@ -408,6 +609,8 @@ impl Scene {
                 .collect(),
             index: SpatialIndex::build(nodes.iter().map(|node| node.bounds).collect()),
             nodes,
+            sources,
+            stale: BTreeSet::new(),
         }
     }
 }
@@ -636,6 +839,148 @@ mod tests {
         assert!(scene.query_visible(Aabb::INFINITE).is_empty());
         scene.remove(b);
         assert!(scene.is_empty());
+    }
+
+    /// Compares every query with those of a scene that has to build its layout from scratch.
+    fn assert_matches_rebuild(scene: &Scene) {
+        let mut fresh = scene.clone();
+        fresh.restructure();
+        assert_eq!(scene.bounds(), fresh.bounds());
+        for id in scene.entries.keys() {
+            assert_eq!(scene.resolved(*id), fresh.resolved(*id));
+            assert_eq!(scene.draw_index(*id), fresh.draw_index(*id));
+            assert_eq!(scene.resolve_unclipped(*id), fresh.resolve_unclipped(*id));
+            if let Some(resolved) = fresh.resolved(*id) {
+                assert_eq!(scene.world_transform(*id), Some(resolved.world));
+            }
+        }
+        let mut areas = vec![Aabb::INFINITE];
+        for i in 0..40u8 {
+            let (x, y) = (
+                f32::from(i % 8) * 60.0 - 90.0,
+                f32::from(i / 8) * 80.0 - 90.0,
+            );
+            areas.push(Aabb::from_xywh(x, y, 45.0, 70.0));
+            assert_eq!(scene.hit_test(v(x, y)), fresh.hit_test(v(x, y)));
+        }
+        for area in areas {
+            assert_eq!(scene.query_visible(area), fresh.query_visible(area));
+            assert_eq!(scene.query_rect(area), fresh.query_rect(area));
+            assert_eq!(scene.count_visible(area), fresh.count_visible(area));
+        }
+    }
+
+    /// Two artboards with 100 shapes each, some of them cut off, and a frame nested in the first.
+    /// Returns the artboards, the nested frame, and a shape in each of the three.
+    fn artboards() -> (Scene, [NodeId; 6]) {
+        let mut scene = Scene::new();
+        let [left, right] = [(0.0, true), (180.0, false)].map(|(x, clip)| {
+            scene.insert(SceneNode {
+                transform: Affine2D::translate(x, 10.0),
+                opacity: 0.5,
+                ..frame(150.0, 150.0, clip)
+            })
+        });
+        let nested = scene.insert(SceneNode {
+            parent: Some(left),
+            transform: Affine2D::translate(40.0, 40.0) * Affine2D::rotate(0.4),
+            ..frame(50.0, 50.0, true)
+        });
+        let [in_left, in_right, in_nested] = [left, right, nested].map(|parent| {
+            let shapes = (0..100u8).map(|i| SceneNode {
+                parent: Some(parent),
+                z_order: i32::from(i % 3),
+                ..rect_at(
+                    f32::from(i % 10) * 18.0,
+                    f32::from(i / 10) * 18.0,
+                    14.0,
+                    14.0,
+                )
+            });
+            let ids: Vec<NodeId> = shapes.map(|shape| scene.insert(shape)).collect();
+            ids[42]
+        });
+        (scene, [left, right, nested, in_left, in_right, in_nested])
+    }
+
+    #[test]
+    fn moves_match_a_rebuilt_layout() {
+        let (mut scene, ids) = artboards();
+        assert_matches_rebuild(&scene);
+        let structure = scene.structure_version();
+        for (step, turn) in [0.0, 0.3, -0.7, 0.0, 1.5].into_iter().enumerate() {
+            for (i, id) in ids.into_iter().enumerate() {
+                let (step, i) = (step as f32, i as f32);
+                // Far enough to leave clipping frames, and to come back into them.
+                let x = if step == 1.0 {
+                    900.0
+                } else {
+                    step * 23.0 - i * 9.0
+                };
+                let transform = Affine2D::translate(x, i * 11.0 - step) * Affine2D::rotate(turn);
+                assert!(scene.set_transform(id, transform));
+                assert!(scene.outdated.get_mut().is_some());
+                // Some updates cover several moves, also of nodes inside each other.
+                if step % 2.0 == 0.0 || i == 5.0 {
+                    assert_matches_rebuild(&scene);
+                }
+            }
+        }
+        assert_eq!(scene.structure_version(), structure);
+    }
+
+    #[test]
+    fn edits_in_place_match_a_rebuilt_layout() {
+        let (mut scene, [left, _, nested, in_left, ..]) = artboards();
+        scene.bounds();
+        scene.update(left, |node| node.opacity = 0.2);
+        assert_matches_rebuild(&scene);
+        scene.update(nested, |node| node.shape = frame(90.0, 20.0, false).shape);
+        assert_matches_rebuild(&scene);
+        scene.update(in_left, |node| {
+            node.stroke = Some(Stroke::new(Color::BLACK, 30.0));
+        });
+        assert_matches_rebuild(&scene);
+        assert!(scene.layout.get().is_some());
+
+        scene.update(nested, |node| node.visible = false);
+        scene.bounds();
+        scene.set_transform(nested, Affine2D::identity());
+        assert_matches_rebuild(&scene);
+        scene.remove(in_left);
+        assert_matches_rebuild(&scene);
+    }
+
+    #[test]
+    fn changes_keep_the_most_drastic_edit() {
+        let mut scene = Scene::new();
+        let id = scene.insert(rect_at(0.0, 0.0, 10.0, 10.0));
+        let changes = |scene: &Scene| scene.changes().collect::<Vec<_>>();
+        assert_eq!(changes(&scene), [(id, Change::Geometry)]);
+        scene.clear_dirty();
+        scene.set_transform(id, Affine2D::translate(1.0, 0.0));
+        scene.upsert(id, rect_at(2.0, 0.0, 10.0, 10.0));
+        assert_eq!(changes(&scene), [(id, Change::Moved)]);
+        scene.update(id, |node| node.opacity = 0.5);
+        scene.set_transform(id, Affine2D::translate(3.0, 0.0));
+        assert_eq!(changes(&scene), [(id, Change::Style)]);
+        scene.remove(id);
+        assert!(changes(&scene).is_empty());
+    }
+
+    #[test]
+    fn subtrees_resolve_without_outer_clips() {
+        let (scene, [left, _, nested, ..]) = artboards();
+        let apart = scene.resolve_unclipped(nested);
+        assert_eq!(apart.len(), 101);
+        assert_eq!(apart[0].clip, None);
+        assert_eq!(apart[0].opacity, 0.5);
+        assert_eq!(apart[0].world, scene.resolved(nested).unwrap().world);
+        assert!(apart[1..].iter().all(|node| node.clip == Some(nested)));
+        // Outermost frames have nothing above them to leave out.
+        for node in scene.resolve_unclipped(left) {
+            assert_eq!(scene.resolved(node.id), Some(&node));
+        }
     }
 
     #[test]
