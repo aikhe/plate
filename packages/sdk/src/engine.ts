@@ -129,6 +129,15 @@ export class PlateEngine {
     this.#engine.set_interactive(interactive);
   }
 
+  /**
+   * Call with the nodes the user starts to drag or edit, and with `[]` when they are done. Dense
+   * scenes then only redraw those nodes and their descendants, as long as the camera rests and
+   * nothing else changes. The first frame takes longer, so wait until a click turns into a drag.
+   */
+  setActiveNodes(ids: readonly NodeId[]): void {
+    this.#engine.set_active_nodes(Float64Array.from(ids));
+  }
+
   /** Adds or replaces a frame. */
   upsertFrame(id: NodeId, options: FrameOptions): void {
     this.batch((batch) => batch.upsertFrame(id, options));

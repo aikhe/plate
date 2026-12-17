@@ -121,6 +121,44 @@ describe('PlateEngine', () => {
       engine.dispose();
     });
 
+    test('only redraws active nodes', async () => {
+      const { engine, state } = await createDense();
+      engine.render();
+      engine.setActiveNodes([1000]);
+      // Two calls fill the copies around the node. Two copy them, and one draws the node.
+      expect(engine.render().drawCalls).toBe(5);
+      for (const x of [20, 30]) {
+        engine.setTransform(1000, [1, 0, 0, 1, x, 0]);
+        expect(engine.render()).toMatchObject({ drawCalls: 3, sdfInstances: 1, gpuUploads: 1 });
+      }
+      expect(engine.render()).toMatchObject({ drawCalls: 3, gpuUploads: 0 });
+
+      engine.setActiveNodes([]);
+      expect(engine.render()).toMatchObject({ drawCalls: 2, sdfInstances: 2000 });
+      expect(engine.render()).toMatchObject({ drawCalls: 1, gpuUploads: 0 });
+
+      state.framebufferStatus = 0;
+      engine.setActiveNodes([1000]);
+      expect(engine.render()).toMatchObject({ visibleNodes: 2000, drawCalls: 1 });
+      engine.dispose();
+    });
+
+    test('moves a dense frame as one copy', async () => {
+      const { engine } = await createDense();
+      engine.batch((batch) => {
+        batch.upsertFrame(5000, { width: 500, height: 500, clip: true });
+        for (let id = 1; id <= 2000; id++) {
+          const transform = [1, 0, 0, 1, (id % 50) * 10, Math.floor(id / 50) * 10] as const;
+          batch.upsertEllipse(id, { parent: 5000, rx: 5, ry: 5, transform, fill: '#000' });
+        }
+      });
+      engine.setActiveNodes([5000]);
+      engine.render();
+      engine.setTransform(5000, [1, 0, 0, 1, 20, 0]);
+      expect(engine.render()).toMatchObject({ drawCalls: 1, gpuUploads: 0 });
+      engine.dispose();
+    });
+
     test('draws shapes directly when there is no layer', async () => {
       const { engine, state } = await createDense();
       state.framebufferStatus = 0;
