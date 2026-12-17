@@ -1,0 +1,650 @@
+use std::collections::HashMap;
+use std::f32::consts::SQRT_2;
+use std::ops::Range;
+
+use plate_math::{Aabb, Affine2D, Color};
+use plate_scene::{
+    sdf, Camera, NodeId, Paint, PathCmd, PathData, ResolvedNode, Scene, SceneNode, Shape, Stroke,
+    StrokeJoin, StrokePosition,
+};
+
+use crate::geometry_cache::{GeometryCache, PaintSlot};
+use crate::instance::{
+    encode_paint, encode_shape, matrix_of, position_code, stroke_flags, PaintData, SdfInstance,
+    SlugInstance, FLAG_CHECKERBOARD, FLAG_ELLIPSE,
+};
+
+/// Extra world drawn around the viewport, as a share of its size. Panning inside it needs no
+/// rebuild.
+const MARGIN: f32 = 0.25;
+
+/// Zooming in by more than this rebuilds the list, which culls again and refines curves.
+const MAX_ZOOM_IN: f32 = 2.0;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BatchKind {
+    Sdf,
+    Slug,
+}
+
+/// Neighboring instances of one kind with the same clip. Takes one draw call.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Batch {
+    pub kind: BatchKind,
+    /// Index into [`DrawList::clips`].
+    pub clip: usize,
+    pub start: usize,
+    pub count: usize,
+}
+
+/// Rotated frame that has to go through the stencil buffer.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ClipMask {
+    pub world: Affine2D,
+    pub size: [f32; 2],
+}
+
+/// Area left over by a chain of nested clipping frames.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Clip {
+    /// World-space intersection of all axis-aligned frames, which a scissor can handle.
+    pub scissor: Aabb,
+    /// Rotated frames, as a range of [`DrawList::masks`].
+    pub masks: Range<usize>,
+}
+
+/// What the current list was built for.
+#[derive(Clone, Copy, Debug)]
+struct Built {
+    version: u64,
+    area: Aabb,
+    scale: f32,
+}
+
+/// A scene as GPU instances, in world space. Stays valid while the camera moves a little, so
+/// panning and zooming usually only change uniforms.
+#[derive(Debug, Default)]
+pub struct DrawList {
+    pub cache: GeometryCache,
+    pub sdf: Vec<SdfInstance>,
+    pub slug: Vec<SlugInstance>,
+    pub batches: Vec<Batch>,
+    /// The first entry clips nothing.
+    pub clips: Vec<Clip>,
+    pub masks: Vec<ClipMask>,
+    /// Curves in all drawn paths.
+    pub curve_count: u32,
+    /// World bounds of every node in the list.
+    bounds: Vec<Aabb>,
+    clip_of_frame: HashMap<NodeId, usize>,
+    built: Option<Built>,
+}
+
+impl DrawList {
+    /// Brings the list up to date. Returns whether the instances changed.
+    ///
+    /// Always pass the same scene. A different one is only noticed if its version differs.
+    pub fn update(&mut self, scene: &mut Scene, camera: &Camera, max_texture_size: u32) -> bool {
+        let view = camera.visible_world_aabb();
+        let next = Built {
+            version: scene.version(),
+            area: view.expand(view.width().max(view.height()) * MARGIN),
+            scale: camera.pixel_scale(),
+        };
+        if let Some(built) = self.built {
+            if built.version == next.version
+                && contains(built.area, view)
+                && next.scale <= built.scale * MAX_ZOOM_IN
+            {
+                return false;
+            }
+        }
+
+        if self.built.map(|built| built.version) != Some(next.version) {
+            self.cache.sync(scene);
+        }
+        self.build(scene, &next);
+        if self.cache.is_over_budget(max_texture_size) {
+            self.cache.reset();
+            self.build(scene, &next);
+            self.cache.rebudget();
+        }
+        self.built = Some(next);
+        true
+    }
+
+    /// Nodes in the list that touch `view`.
+    pub fn count_visible(&self, view: Aabb) -> u32 {
+        let visible = self.bounds.iter().filter(|bounds| bounds.intersects(view));
+        visible.count() as u32
+    }
+
+    fn build(&mut self, scene: &Scene, next: &Built) {
+        self.sdf.clear();
+        self.slug.clear();
+        self.batches.clear();
+        self.masks.clear();
+        self.clips.clear();
+        self.clips.push(Clip {
+            scissor: Aabb::INFINITE,
+            masks: 0..0,
+        });
+        self.clip_of_frame.clear();
+        self.bounds.clear();
+        self.curve_count = 0;
+
+        for id in scene.query_visible(next.area) {
+            let (Some(resolved), Some(node)) = (scene.resolved(id), scene.get(id)) else {
+                continue;
+            };
+            if resolved.opacity <= 0.0 || resolved.world.inverse().is_none() {
+                continue;
+            }
+            self.bounds.push(resolved.bounds);
+            self.push_node(scene, resolved, node, next.scale);
+        }
+    }
+
+    fn push_node(
+        &mut self,
+        scene: &Scene,
+        resolved: &ResolvedNode,
+        node: &SceneNode,
+        pixel_scale: f32,
+    ) {
+        let fill = node.fill.as_ref();
+        let stroke = node
+            .stroke
+            .as_ref()
+            .filter(|stroke| stroke.width.is_finite() && stroke.width > 0.0);
+        let primitive = match &node.shape {
+            Shape::Path(path) => {
+                self.push_path(scene, resolved, path, fill, stroke, pixel_scale);
+                return;
+            }
+            Shape::Rect {
+                width,
+                height,
+                radii,
+            } => Primitive {
+                size: [*width, *height],
+                radii: sdf::fit_radii(*width, *height, *radii),
+                flags: 0,
+                bounds: node.shape.bounds(),
+            },
+            Shape::Ellipse { rx, ry } => Primitive {
+                size: [rx.max(f32::EPSILON), ry.max(f32::EPSILON)],
+                radii: [0.0; 4],
+                flags: FLAG_ELLIPSE,
+                bounds: node.shape.bounds(),
+            },
+            Shape::Frame {
+                width,
+                height,
+                background,
+                show_checkerboard,
+                ..
+            } => {
+                let frame = Primitive {
+                    size: [*width, *height],
+                    radii: [0.0; 4],
+                    flags: 0,
+                    bounds: node.shape.bounds(),
+                };
+                if *show_checkerboard || background.is_some() {
+                    let backdrop = Primitive {
+                        flags: if *show_checkerboard {
+                            FLAG_CHECKERBOARD
+                        } else {
+                            0
+                        },
+                        ..frame
+                    };
+                    let color = Paint::Solid(background.unwrap_or(Color::TRANSPARENT));
+                    self.push_sdf(scene, resolved, &backdrop, Some(&color), None);
+                }
+                frame
+            }
+        };
+        if fill.is_some() || stroke.is_some() {
+            self.push_sdf(scene, resolved, &primitive, fill, stroke);
+        }
+    }
+
+    fn push_sdf(
+        &mut self,
+        scene: &Scene,
+        resolved: &ResolvedNode,
+        primitive: &Primitive,
+        fill: Option<&Paint>,
+        stroke: Option<&Stroke>,
+    ) {
+        let (id, world, bounds) = (resolved.id, &resolved.world, primitive.bounds);
+        let stroke_paint = stroke.map(|stroke| &stroke.paint);
+        let (fill, fill_code) = self.paint(id, PaintSlot::Fill, fill, bounds);
+        let (stroke_paint, stroke_code) = self.paint(id, PaintSlot::Stroke, stroke_paint, bounds);
+
+        let width = stroke.map_or(0.0, |stroke| stroke.width);
+        let position = stroke.map_or(StrokePosition::Center, |stroke| stroke.position);
+        let join = stroke.map_or(StrokeJoin::Miter, corner_join);
+        let reach = match position {
+            StrokePosition::Center => width * 0.5,
+            StrokePosition::Inside => 0.0,
+            StrokePosition::Outside => width,
+        };
+        self.batch(scene, resolved, BatchKind::Sdf, bounds.expand(reach));
+        self.sdf.push(SdfInstance {
+            matrix: matrix_of(world),
+            translate: [world.tx, world.ty],
+            size: primitive.size,
+            radii: primitive.radii,
+            stroke_width: width,
+            opacity: resolved.opacity.min(1.0),
+            fill,
+            stroke: stroke_paint,
+            flags: primitive.flags | stroke_flags(position, join),
+            fill_code,
+            stroke_code,
+        });
+    }
+
+    fn push_path(
+        &mut self,
+        scene: &Scene,
+        resolved: &ResolvedNode,
+        path: &PathData,
+        fill: Option<&Paint>,
+        stroke: Option<&Stroke>,
+        pixel_scale: f32,
+    ) {
+        let (id, world) = (resolved.id, &resolved.world);
+        let stretch = world.a.hypot(world.b).max(world.c.hypot(world.d));
+        let scale = stretch * pixel_scale * MAX_ZOOM_IN;
+
+        // Open paths have no inside, so their strokes are always centered and never masked.
+        let position = match stroke {
+            Some(stroke) if is_closed(path) => stroke.position,
+            _ => StrokePosition::Center,
+        };
+        // The fill outline also keeps one-sided strokes on their side.
+        let needs_fill = fill.is_some() || position != StrokePosition::Center;
+        let fill_shape = needs_fill
+            .then(|| self.cache.fill(id, path, scale))
+            .filter(|shape| shape.curve_count > 0);
+        let stroke_shape = stroke
+            .map(|stroke| self.cache.stroke(id, path, stroke, scale))
+            .filter(|shape| shape.curve_count > 0);
+        let shapes = || fill_shape.iter().chain(&stroke_shape);
+        let covered = shapes().fold(Aabb::EMPTY, |all, shape| all.union(shape.bounds));
+        if covered.is_empty() {
+            return;
+        }
+        self.curve_count += shapes().map(|shape| shape.curve_count).sum::<u32>();
+
+        // A missing outline takes no space: its bounds collapse onto a point of the other one.
+        let corner = [covered.min.x, covered.min.y, covered.min.x, covered.min.y];
+        let missing = (corner, [0; 2]);
+        let (fill_bounds, fill_shape) = fill_shape.as_ref().map_or(missing, encode_shape);
+        let (stroke_bounds, stroke_shape) = stroke_shape.as_ref().map_or(missing, encode_shape);
+
+        let bounds = path.bounds();
+        let stroke_paint = stroke.map(|stroke| &stroke.paint);
+        let (fill, fill_code) = self.paint(id, PaintSlot::Fill, fill, bounds);
+        let (stroke, stroke_code) = self.paint(id, PaintSlot::Stroke, stroke_paint, bounds);
+        self.batch(scene, resolved, BatchKind::Slug, covered);
+        self.slug.push(SlugInstance {
+            matrix: matrix_of(world),
+            translate: [world.tx, world.ty],
+            opacity: resolved.opacity.min(1.0),
+            fill_bounds,
+            stroke_bounds,
+            fill,
+            stroke,
+            fill_shape,
+            stroke_shape,
+            position: position_code(position),
+            fill_code,
+            stroke_code,
+        });
+    }
+
+    fn paint(
+        &mut self,
+        id: NodeId,
+        slot: PaintSlot,
+        paint: Option<&Paint>,
+        bounds: Aabb,
+    ) -> (PaintData, u32) {
+        encode_paint(paint, bounds, |stops| self.cache.gradient(id, slot, stops))
+    }
+
+    /// Counts one more instance covering `local_bounds`, in the current batch if possible.
+    fn batch(
+        &mut self,
+        scene: &Scene,
+        resolved: &ResolvedNode,
+        kind: BatchKind,
+        local_bounds: Aabb,
+    ) {
+        let mut clip = 0;
+        if let Some(frame) = resolved.clip {
+            let index = self.clip(scene, frame);
+            let Clip { scissor, masks } = &self.clips[index];
+            // Most children sit well inside their frame. Not clipping them keeps batches together.
+            let world_bounds = resolved.world.transform_aabb(local_bounds);
+            if !masks.is_empty() || !contains(*scissor, world_bounds) {
+                clip = index;
+            }
+        }
+        match self.batches.last_mut() {
+            Some(last) if last.kind == kind && last.clip == clip => last.count += 1,
+            _ => self.batches.push(Batch {
+                kind,
+                clip,
+                start: match kind {
+                    BatchKind::Sdf => self.sdf.len(),
+                    BatchKind::Slug => self.slug.len(),
+                },
+                count: 1,
+            }),
+        }
+    }
+
+    /// Index of the clip for children of `frame`, combined with every clipping frame above it.
+    fn clip(&mut self, scene: &Scene, frame: NodeId) -> usize {
+        if let Some(index) = self.clip_of_frame.get(&frame) {
+            return *index;
+        }
+        let first_mask = self.masks.len();
+        let mut scissor = Aabb::INFINITE;
+        let frames =
+            std::iter::successors(scene.resolved(frame), |frame| scene.resolved(frame.clip?));
+        for resolved in frames {
+            let Some(node) = scene.get(resolved.id) else {
+                continue;
+            };
+            let bounds = node.shape.bounds();
+            if is_axis_aligned(&resolved.world) {
+                scissor = scissor.intersection(resolved.world.transform_aabb(bounds));
+            } else {
+                self.masks.push(ClipMask {
+                    world: resolved.world,
+                    size: [bounds.width(), bounds.height()],
+                });
+            }
+        }
+        let index = self.clips.len();
+        self.clips.push(Clip {
+            scissor,
+            masks: first_mask..self.masks.len(),
+        });
+        self.clip_of_frame.insert(frame, index);
+        index
+    }
+}
+
+/// Geometry shared by a frame's backdrop and its own paints.
+#[derive(Clone, Copy)]
+struct Primitive {
+    size: [f32; 2],
+    radii: [f32; 4],
+    flags: u32,
+    bounds: Aabb,
+}
+
+/// Join at square corners, where a miter needs a limit of at least the square root of two.
+fn corner_join(stroke: &Stroke) -> StrokeJoin {
+    match stroke.join {
+        StrokeJoin::Miter if stroke.miter_limit < SQRT_2 => StrokeJoin::Bevel,
+        join => join,
+    }
+}
+
+/// Checks if every subpath that draws something ends with `Close`.
+fn is_closed(path: &PathData) -> bool {
+    let mut open = false;
+    for command in &path.commands {
+        open = match command {
+            PathCmd::MoveTo(_) if open => return false,
+            PathCmd::MoveTo(_) | PathCmd::Close => false,
+            PathCmd::LineTo(_) | PathCmd::QuadTo(..) | PathCmd::CubicTo(..) => true,
+        };
+    }
+    !open
+}
+
+/// Checks if a transformed rectangle is still upright, including quarter turns.
+fn is_axis_aligned(transform: &Affine2D) -> bool {
+    let Affine2D { a, b, c, d, .. } = *transform;
+    let (straight, turned) = (a.abs() + d.abs(), b.abs() + c.abs());
+    straight.min(turned) <= straight.max(turned) * 1e-6
+}
+
+fn contains(outer: Aabb, inner: Aabb) -> bool {
+    outer.contains_point(inner.min) && outer.contains_point(inner.max)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use plate_math::Vec2;
+    use plate_scene::{GradientStop, LinearGradient, PathBuilder};
+    use std::f32::consts::FRAC_PI_2;
+
+    const LIMIT: u32 = 8192;
+
+    fn camera() -> Camera {
+        Camera::new(1000.0, 1000.0, 1.0)
+    }
+
+    fn filled(shape: Shape, x: f32, y: f32) -> SceneNode {
+        SceneNode {
+            transform: Affine2D::translate(x, y),
+            fill: Some(Color::BLACK.into()),
+            ..SceneNode::new(shape)
+        }
+    }
+
+    fn rect(x: f32, y: f32) -> SceneNode {
+        let shape = Shape::Rect {
+            width: 10.0,
+            height: 10.0,
+            radii: [0.0; 4],
+        };
+        filled(shape, x, y)
+    }
+
+    fn triangle(close: bool) -> SceneNode {
+        let mut builder = PathBuilder::new();
+        builder
+            .move_to(Vec2::ZERO)
+            .line_to(Vec2::new(50.0, 0.0))
+            .line_to(Vec2::new(0.0, 50.0));
+        if close {
+            builder.close();
+        }
+        filled(Shape::Path(builder.build()), 100.0, 100.0)
+    }
+
+    fn frame(transform: Affine2D) -> SceneNode {
+        SceneNode {
+            transform,
+            ..SceneNode::new(Shape::Frame {
+                width: 100.0,
+                height: 100.0,
+                background: Some(Color::WHITE),
+                clip: true,
+                show_checkerboard: false,
+            })
+        }
+    }
+
+    fn built(scene: &mut Scene) -> DrawList {
+        let mut list = DrawList::default();
+        assert!(list.update(scene, &camera(), LIMIT));
+        list
+    }
+
+    #[test]
+    fn neighbors_of_one_kind_share_a_batch() {
+        let mut scene = Scene::new();
+        for node in [
+            rect(0.0, 0.0),
+            rect(20.0, 0.0),
+            filled(Shape::Ellipse { rx: 5.0, ry: 5.0 }, 50.0, 5.0),
+            triangle(true),
+            triangle(true),
+            rect(40.0, 0.0),
+        ] {
+            scene.insert(node);
+        }
+        let list = built(&mut scene);
+        let batch = |kind, start, count| Batch {
+            kind,
+            clip: 0,
+            start,
+            count,
+        };
+        assert_eq!(
+            list.batches,
+            [
+                batch(BatchKind::Sdf, 0, 3),
+                batch(BatchKind::Slug, 0, 2),
+                batch(BatchKind::Sdf, 3, 1),
+            ]
+        );
+        assert_eq!((list.sdf.len(), list.slug.len()), (4, 2));
+        assert_eq!(list.curve_count, 6);
+        assert_eq!(list.count_visible(camera().visible_world_aabb()), 6);
+    }
+
+    #[test]
+    fn only_children_crossing_the_frame_edge_are_clipped() {
+        let mut scene = Scene::new();
+        let parent = scene.insert(frame(Affine2D::translate(200.0, 100.0)));
+        for x in [10.0, 95.0, 98.0] {
+            scene.insert(SceneNode {
+                parent: Some(parent),
+                ..rect(x, 10.0)
+            });
+        }
+        let list = built(&mut scene);
+        // The backdrop and the first child need no clip.
+        let batches: Vec<_> = list.batches.iter().map(|b| (b.clip, b.count)).collect();
+        assert_eq!(batches, [(0, 2), (1, 2)]);
+        let area = Aabb::from_xywh(200.0, 100.0, 100.0, 100.0);
+        assert_eq!(list.clips[1].scissor, area);
+        assert!(list.clips[1].masks.is_empty());
+    }
+
+    #[test]
+    fn nested_frames_split_into_scissor_and_masks() {
+        let mut scene = Scene::new();
+        let outer = scene.insert(frame(Affine2D::identity()));
+        let turned = scene.insert(SceneNode {
+            parent: Some(outer),
+            ..frame(Affine2D::rotate(0.5))
+        });
+        scene.insert(SceneNode {
+            parent: Some(turned),
+            ..rect(20.0, 20.0)
+        });
+        let list = built(&mut scene);
+        let clip = &list.clips[list.batches.last().unwrap().clip];
+        assert_eq!(clip.scissor, Aabb::from_xywh(0.0, 0.0, 100.0, 100.0));
+        let masks = &list.masks[clip.masks.clone()];
+        assert_eq!(masks.len(), 1);
+        assert_eq!(masks[0].world, Affine2D::rotate(0.5));
+        assert!(is_axis_aligned(&Affine2D::rotate(FRAC_PI_2)));
+    }
+
+    #[test]
+    fn small_camera_moves_reuse_the_list() {
+        let mut scene = Scene::new();
+        let id = scene.insert(rect(0.0, 0.0));
+        scene.insert(rect(1100.0, 0.0));
+        let mut list = built(&mut scene);
+        let mut camera = camera();
+        // The second node is inside the margin, so it is drawn but not reported as visible.
+        assert_eq!(list.sdf.len(), 2);
+        assert_eq!(list.count_visible(camera.visible_world_aabb()), 1);
+
+        camera.pan_screen(-100.0, 50.0);
+        camera.zoom_at_screen(1.9, 500.0, 500.0);
+        assert!(!list.update(&mut scene, &camera, LIMIT));
+        camera.zoom_at_screen(1.1, 500.0, 500.0);
+        assert!(list.update(&mut scene, &camera, LIMIT));
+        camera.pan_screen(5000.0, 0.0);
+        assert!(list.update(&mut scene, &camera, LIMIT));
+        assert!(list.sdf.is_empty());
+
+        assert!(!list.update(&mut scene, &camera, LIMIT));
+        scene.set_transform(id, Affine2D::translate(5.0, 5.0));
+        assert!(list.update(&mut scene, &camera, LIMIT));
+    }
+
+    #[test]
+    fn one_sided_strokes_keep_a_fill_mask() {
+        for (close, position, masked) in [
+            (true, StrokePosition::Center, false),
+            (true, StrokePosition::Inside, true),
+            (true, StrokePosition::Outside, true),
+            (false, StrokePosition::Inside, false),
+        ] {
+            let mut scene = Scene::new();
+            scene.insert(SceneNode {
+                fill: None,
+                stroke: Some(Stroke {
+                    position,
+                    ..Stroke::new(Color::BLACK, 4.0)
+                }),
+                ..triangle(close)
+            });
+            let list = built(&mut scene);
+            assert_eq!(list.slug.len(), 1);
+            let instance = list.slug[0];
+            assert_eq!(instance.fill_shape[1] != 0, masked);
+            assert_eq!(instance.position != 0, masked);
+            assert_ne!(instance.stroke_shape[1], 0);
+        }
+    }
+
+    #[test]
+    fn nodes_without_pixels_are_skipped() {
+        let mut scene = Scene::new();
+        scene.insert(SceneNode {
+            opacity: 0.0,
+            ..rect(0.0, 0.0)
+        });
+        scene.insert(SceneNode {
+            transform: Affine2D::scale(0.0, 1.0),
+            ..rect(0.0, 0.0)
+        });
+        scene.insert(filled(Shape::Path(PathData::default()), 0.0, 0.0));
+        assert!(built(&mut scene).batches.is_empty());
+    }
+
+    #[test]
+    fn full_atlases_start_over_with_visible_shapes() {
+        let mut scene = Scene::new();
+        let mut list = DrawList::default();
+        let id = scene.insert(triangle(true));
+        for i in 0..1500u16 {
+            let stop = |position, color| GradientStop { position, color };
+            let paint = Paint::LinearGradient(LinearGradient {
+                start: Vec2::ZERO,
+                end: Vec2::new(1.0, 0.0),
+                stops: vec![
+                    stop(f32::from(i) / 1500.0, Color::BLACK),
+                    stop(1.0, Color::WHITE),
+                ],
+                transform: Affine2D::identity(),
+            });
+            scene.update(id, |node| node.fill = Some(paint));
+            list.update(&mut scene, &camera(), LIMIT);
+        }
+        assert_eq!(list.cache.epoch(), 1);
+        assert!(list.cache.gradients.height() < 1024);
+        assert_eq!((list.slug.len(), list.cache.slug.curves.len()), (1, 6));
+    }
+}
