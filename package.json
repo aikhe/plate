@@ -1,0 +1,21 @@
+{
+  "name": "plate",
+  "private": true,
+  "type": "module",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/aikhe/plate.git"
+  },
+  "workspaces": [
+    "packages/*"
+  ],
+  "scripts": {
+    "build:wasm": "wasm-pack build crates/plate-wasm --target web --release --out-dir ../../packages/sdk/wasm --out-name plate_wasm",
+    "build:wasm:dev": "wasm-pack build crates/plate-wasm --target web --dev --out-dir ../../packages/sdk/wasm --out-name plate_wasm",
+    "build:sdk": "bun run --cwd packages/sdk build",
+    "build": "bun run build:wasm && bun run build:sdk",
+    "test:rust": "cargo test --workspace",
+    "check:rust": "cargo check --workspace && cargo check -p plate-wasm --target wasm32-unknown-unknown"
+  }
+}

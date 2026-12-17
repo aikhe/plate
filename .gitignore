@@ -1,0 +1,25 @@
+# Rust / WASM build artifacts
+/target
+**/*.rs.bk
+Cargo.lock
+pkg/
+
+# Node / Bun / SDK build artifacts
+node_modules/
+dist/
+.turbo/
+*.tsbuildinfo
+
+# Local testing playground (intentionally untracked)
+playground/
+/playground
+
+# Generated WASM bundle inside SDK (rebuilt via build:wasm)
+packages/sdk/wasm/
+
+# OS / Editor
+.DS_Store
+Thumbs.db
+.env
+.env.local
+*.log

@@ -1,0 +1,31 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/plate-math",
+    "crates/plate-scene",
+    "crates/plate-geometry",
+    "crates/plate-webgl2",
+    "crates/plate-wasm",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+repository = "https://github.com/aikhe/plate"
+authors = ["aikhe"]
+
+[workspace.dependencies]
+plate-math = { path = "crates/plate-math" }
+plate-scene = { path = "crates/plate-scene" }
+plate-geometry = { path = "crates/plate-geometry" }
+plate-webgl2 = { path = "crates/plate-webgl2" }
+wasm-bindgen = "0.2"
+js-sys = "0.3"
+web-sys = "0.3"
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+panic = "abort"
