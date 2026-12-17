@@ -1,0 +1,10 @@
+[package]
+name = "plate-geometry"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+plate-math.workspace = true
+plate-scene.workspace = true

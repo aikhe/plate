@@ -1,0 +1,11 @@
+//! Turns Plate shapes into texture data for the GPU: Slug curves, gradient ramps, and strokes.
+
+mod atlas;
+mod gradient;
+mod slug;
+mod stroke;
+
+pub use atlas::{BandAtlas, CurveAtlas, TexelAtlas, ATLAS_WIDTH};
+pub use gradient::{GradientAtlas, GRADIENT_WIDTH};
+pub use slug::{eval_slug_coverage, SlugAtlas, SlugShapeHandle, MAX_BANDS};
+pub use stroke::stroke_to_quads;

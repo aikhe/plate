@@ -1,0 +1,9 @@
+[package]
+name = "plate-scene"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+plate-math.workspace = true

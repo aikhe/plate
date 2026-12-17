@@ -1,0 +1,23 @@
+//! Retained 2D scene graph for Plate: nodes, styles, camera, culling, and hit testing.
+//!
+//! Space is Y-down throughout, matching the DOM, Canvas, and SVG.
+
+mod camera;
+mod node;
+mod path;
+mod scene;
+pub mod sdf;
+mod shape;
+mod spatial_index;
+mod style;
+
+pub use camera::Camera;
+pub use node::{NodeId, SceneNode};
+pub use path::{Contour, PathBuilder, PathCmd, PathData};
+pub use scene::{ResolvedNode, Scene};
+pub use shape::Shape;
+pub use spatial_index::SpatialIndex;
+pub use style::{
+    FillRule, GradientStop, LinearGradient, Paint, RadialGradient, Stroke, StrokeCap, StrokeJoin,
+    StrokePosition,
+};
