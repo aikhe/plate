@@ -177,10 +177,20 @@ export interface NodeOptions {
   stroke?: Stroke;
 }
 
-/** Artboard spanning `(0, 0)` to `(width, height)`. */
+/** One radius, or top-left, top-right, bottom-right, and bottom-left. */
+export type CornerRadius =
+  | number
+  | readonly [topLeft: number, topRight: number, bottomRight: number, bottomLeft: number];
+
+/**
+ * Artboard spanning `(0, 0)` to `(width, height)`. Below an `opacity` of 1, it fades together with
+ * its children as one picture, like a group.
+ */
 export interface FrameOptions extends NodeOptions {
   width: number;
   height: number;
+  /** Also rounds the clip. Defaults to 0. */
+  cornerRadius?: CornerRadius;
   /** Drawn below `fill`. */
   background?: Color;
   /** Hides the parts of descendants outside the frame. Defaults to `false`. */
@@ -193,8 +203,8 @@ export interface FrameOptions extends NodeOptions {
 export interface RectOptions extends NodeOptions {
   width: number;
   height: number;
-  /** One radius, or top-left, top-right, bottom-right, and bottom-left. Defaults to 0. */
-  cornerRadius?: number | readonly [tl: number, tr: number, br: number, bl: number];
+  /** Defaults to 0. */
+  cornerRadius?: CornerRadius;
 }
 
 /** Ellipse centered at `(0, 0)`. */
@@ -206,6 +216,41 @@ export interface EllipseOptions extends NodeOptions {
 export interface PathOptions extends NodeOptions {
   path: PathData;
 }
+
+/**
+ * Container without a shape of its own. Below an `opacity` of 1, its children are drawn on top of
+ * each other first and then fade as one picture, like SVG `<g opacity>`.
+ */
+export type GroupOptions = Omit<NodeOptions, 'fill' | 'stroke'>;
+
+/** Chosen by the caller, from 0 to 2^32 - 1. Unrelated to node IDs. */
+export type ImageId = number;
+
+/** Image spanning `(0, 0)` to `(width, height)`. */
+export interface ImageOptions extends Omit<NodeOptions, 'fill' | 'stroke'> {
+  /** From `engine.uploadImage`. Nothing is drawn until that image is there. */
+  imageId: ImageId;
+  width: number;
+  height: number;
+  /** Part of the image to show, from 0 to 1. Starts at the top left. Defaults to all of it. */
+  uv?: readonly [u0: number, v0: number, u1: number, v1: number];
+  /** Keeps the image's pixels crisp instead of smoothing them. Defaults to `false`. */
+  pixelated?: boolean;
+}
+
+/** Straight (not premultiplied) RGBA, 8 bits per channel, such as an `ImageData`. */
+export interface RawImage {
+  readonly width: number;
+  readonly height: number;
+  readonly data: Uint8Array | Uint8ClampedArray;
+}
+
+export type ImageSource =
+  | HTMLImageElement
+  | HTMLCanvasElement
+  | ImageBitmap
+  | OffscreenCanvas
+  | RawImage;
 
 export interface CameraState {
   /** World point at the left edge of the viewport. */
@@ -227,7 +272,7 @@ export interface GridOptions {
 
 /** What one frame took to draw. */
 export interface RenderStats {
-  /** Includes the grid and clipping masks. */
+  /** Includes the grid, clipping masks, and faded groups. */
   drawCalls: number;
   /** Nodes touching the viewport. */
   visibleNodes: number;

@@ -4,9 +4,13 @@ import {
   Affine2D,
   parseColor,
   type Color,
+  type CornerRadius,
   type EllipseOptions,
   type FrameOptions,
   type GradientStop,
+  type GroupOptions,
+  type ImageId,
+  type ImageOptions,
   type NodeId,
   type NodeOptions,
   type Paint,
@@ -23,6 +27,8 @@ export const Opcode = {
   SetTransform: 5,
   Remove: 6,
   Clear: 7,
+  UpsertImage: 8,
+  UpsertGroup: 9,
 } as const;
 
 type Opcode = (typeof Opcode)[keyof typeof Opcode];
@@ -33,6 +39,7 @@ export const NodeFlag = {
   Checkerboard: 4,
   Background: 8,
   EvenOdd: 16,
+  Pixelated: 32,
 } as const;
 
 const PAINT_KIND = { solid: 0, linear: 1, radial: 2 } as const;
@@ -42,6 +49,7 @@ const STROKE_CAP = { butt: 0, round: 1, square: 2 } as const;
 
 const UPSERT_BYTES = 28;
 const MAX_U16 = 0xffff;
+const MAX_U32 = 0xffff_ffff;
 
 /** The two streams `PlateWasmEngine.apply_commands` takes. */
 export interface EncodedBatch {
@@ -61,19 +69,20 @@ export class BatchBuilder {
   #floatsLength = 0;
 
   upsertFrame(id: NodeId, options: FrameOptions): this {
-    const { width, height, background, clip, checkerboard } = options;
+    const { width, height, cornerRadius, background, clip, checkerboard } = options;
     const flags =
       (clip ? NodeFlag.Clip : 0) |
       (checkerboard ? NodeFlag.Checkerboard : 0) |
       (background ? NodeFlag.Background : 0);
     const color = background ? parseColor(background) : [0, 0, 0, 0];
-    return this.#upsert(Opcode.UpsertFrame, id, options, flags, [width, height, ...color]);
+    const geometry = [width, height, ...color, ...encodeRadii(cornerRadius)];
+    return this.#upsert(Opcode.UpsertFrame, id, options, flags, geometry);
   }
 
   upsertRect(id: NodeId, options: RectOptions): this {
-    const { width, height, cornerRadius: r = 0 } = options;
-    const radii = typeof r === 'number' ? [r, r, r, r] : r;
-    return this.#upsert(Opcode.UpsertRect, id, options, 0, [width, height, ...radii]);
+    const { width, height, cornerRadius } = options;
+    const geometry = [width, height, ...encodeRadii(cornerRadius)];
+    return this.#upsert(Opcode.UpsertRect, id, options, 0, geometry);
   }
 
   upsertEllipse(id: NodeId, options: EllipseOptions): this {
@@ -83,7 +92,24 @@ export class BatchBuilder {
   upsertPath(id: NodeId, options: PathOptions): this {
     const { commands, coordinates, fillRule } = options.path;
     const flags = fillRule === 'evenodd' ? NodeFlag.EvenOdd : 0;
-    return this.#upsert(Opcode.UpsertPath, id, options, flags, coordinates, commands);
+    this.#upsert(Opcode.UpsertPath, id, options, flags, coordinates);
+    const at = this.#reserveOps(4 + Math.ceil(commands.length / 4) * 4);
+    this.#ops.setUint32(at, commands.length, true);
+    new Uint8Array(this.#ops.buffer).set(commands, at + 4);
+    return this;
+  }
+
+  upsertImage(id: NodeId, options: ImageOptions): this {
+    const { imageId, width, height, uv = [0, 0, 1, 1], pixelated } = options;
+    checkImageId(imageId);
+    const flags = pixelated ? NodeFlag.Pixelated : 0;
+    this.#upsert(Opcode.UpsertImage, id, options, flags, [width, height, ...uv]);
+    this.#ops.setUint32(this.#reserveOps(4), imageId, true);
+    return this;
+  }
+
+  upsertGroup(id: NodeId, options: GroupOptions = {}): this {
+    return this.#upsert(Opcode.UpsertGroup, id, options, 0, []);
   }
 
   /** Moves a node. Does nothing if it does not exist. */
@@ -121,13 +147,13 @@ export class BatchBuilder {
     this.#setId(at + 4, id);
   }
 
+  /** Some shapes have more bytes, which go right after this. */
   #upsert(
     opcode: Opcode,
     id: NodeId,
     options: NodeOptions,
     shapeFlags: number,
     geometry: ArrayLike<number>,
-    pathCommands?: Uint8Array,
   ): this {
     const {
       parent,
@@ -153,11 +179,6 @@ export class BatchBuilder {
     this.#ops.setInt32(at + 8, zOrder, true);
     this.#setId(at + 12, id);
     this.#setId(at + 20, parent ?? 0);
-    if (pathCommands) {
-      const count = this.#reserveOps(4 + Math.ceil(pathCommands.length / 4) * 4);
-      this.#ops.setUint32(count, pathCommands.length, true);
-      new Uint8Array(this.#ops.buffer).set(pathCommands, count + 4);
-    }
 
     this.#pushFloats(transform);
     this.#pushFloats([opacity]);
@@ -202,6 +223,17 @@ function checkId(id: NodeId) {
   if (!Number.isSafeInteger(id) || id <= 0) {
     throw new RangeError(`Node IDs must be positive integers, got ${id}`);
   }
+}
+
+/** Checks an image ID, which would wrap around when written as a 32-bit integer. */
+export function checkImageId(id: ImageId) {
+  if (!Number.isInteger(id) || id < 0 || id > MAX_U32) {
+    throw new RangeError(`Image IDs must be integers from 0 to ${MAX_U32}, got ${id}`);
+  }
+}
+
+function encodeRadii(radius: CornerRadius = 0): readonly number[] {
+  return typeof radius === 'number' ? [radius, radius, radius, radius] : radius;
 }
 
 function encodePaint(paint: Paint | Color): number[] {

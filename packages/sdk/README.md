@@ -44,12 +44,44 @@ You choose the IDs: any positive integer. An upsert adds a node, or replaces it 
 
 | Method          | Origin   | Notes                                                                  |
 | --------------- | -------- | ---------------------------------------------------------------------- |
-| `upsertFrame`   | top left | Can clip its children and show a checkerboard                          |
+| `upsertFrame`   | top left | Can clip its children, round its corners, and show a checkerboard      |
 | `upsertRect`    | top left | One corner radius, or four                                             |
 | `upsertEllipse` | center   |                                                                        |
 | `upsertPath`    | local    | From `PathBuilder` or `parseSvgPath`, with `nonzero` or `evenodd` fill |
+| `upsertImage`   | top left | Shows all or part of an uploaded image, smooth or pixelated            |
+| `upsertGroup`   | parent   | No shape of its own, only children                                     |
 
-Every node takes a `parent`, `zOrder`, `transform`, `visible`, `opacity`, `fill`, and `stroke`. Colors are hex strings or `[r, g, b, a]` from 0 to 1.
+Every node takes a `parent`, `zOrder`, `transform`, `visible`, and `opacity`. All but images and groups also take a `fill` and `stroke`. Colors are hex strings or `[r, g, b, a]` from 0 to 1.
+
+Groups and frames fade as one picture, like SVG `<g opacity>`: children that overlap do not show through each other.
+
+```ts
+engine.upsertGroup(1, { opacity: 0.5 });
+engine.upsertRect(2, { parent: 1, width: 80, height: 80, fill: '#00f' });
+engine.upsertRect(3, { parent: 1, width: 80, height: 80, fill: '#f00' });
+```
+
+## Images
+
+Upload an image once, then show it in any number of nodes. Sources are image elements, canvases, `ImageBitmap`s, `ImageData`, or `{ width, height, data }` with straight RGBA bytes.
+
+```ts
+const photo = new Image();
+photo.src = '/photo.jpg';
+await photo.decode();
+
+engine.uploadImage(1, photo);
+engine.upsertImage(10, {
+  imageId: 1,
+  width: 400,
+  height: 600,
+  uv: [0, 0, 0.5, 1], // left half
+  pixelated: true, // crisp pixels when zoomed in
+});
+engine.removeImage(1); // frees the texture
+```
+
+The engine keeps a reference to each source, so that it can upload them again after a lost WebGL context. Do not close an `ImageBitmap` before `removeImage`.
 
 ## Many changes at once
 
@@ -90,7 +122,7 @@ window.addEventListener('resize', () => {
 });
 ```
 
-Scenes with thousands of visible shapes are drawn into a texture once and copied from there, so panning stays cheap. To keep zooming just as smooth, tell the engine when the camera is moving:
+Scenes with thousands of visible shapes, or with paths that cover the screen several times, are drawn into a texture once and copied from there, so panning stays cheap. To keep zooming just as smooth, tell the engine when the camera is moving:
 
 ```ts
 let settleTimer = 0;
@@ -123,7 +155,7 @@ engine.setActiveNodes([]);
 engine.render();
 ```
 
-A lost WebGL context restores itself and redraws.
+A lost WebGL context restores itself, uploads its images again, and redraws.
 
 ## Loading the WASM file
 

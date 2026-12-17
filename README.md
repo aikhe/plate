@@ -13,7 +13,8 @@ Plate avoids per-zoom bitmap rasterization and heavy polygon tessellation. Panni
 3. **Shading.** Consecutive shapes with matching clip state draw in instanced WebGL2 batches via [draw_list.rs](crates/plate-webgl2/src/draw_list.rs):
    - **Paths** evaluate exact quadratic ray winding and analytical subpixel coverage in [slug.frag](crates/plate-webgl2/src/shaders/slug.frag) (`nonzero` and `evenodd`), with shader-masked one-sided strokes.
    - **Rects, ellipses, and frames** evaluate exact signed distance fields in [sdf.frag](crates/plate-webgl2/src/shaders/sdf.frag), including 4 independent CSS-fitted corner radii, miter/round/bevel joins, and procedural checkerboards.
-4. **Caching.** Dense views (`>= 1,500` visible shapes) bake into an offscreen [layer cache](crates/plate-webgl2/src/cache_fbo.rs) so panning blits in 1 draw call. While dragging or editing active nodes, a [3-layer sandwich cache](crates/plate-webgl2/src/sandwich.rs) freezes static geometry below and above the active selection so dragging inside a 90k+ shape canvas runs in ~4 draw calls with exact z-order.
+4. **Compositing.** Frames and groups below full opacity draw into pooled [scratch buffers](crates/plate-webgl2/src/scratch.rs) and fade as one picture, like SVG `<g opacity>`. Containers with a single visible item skip the buffer.
+5. **Caching.** Dense views (`>= 1,500` visible shapes, or paths covering the viewport `>= 2.5` times) bake into an offscreen [layer cache](crates/plate-webgl2/src/cache_fbo.rs) so panning blits in 1 draw call. While dragging or editing active nodes, a [3-layer sandwich cache](crates/plate-webgl2/src/sandwich.rs) freezes static geometry below and above the active selection so dragging inside a 90k+ shape canvas runs in ~4 draw calls with exact z-order.
 
 See [docs/architecture.md](docs/architecture.md) for atlas layouts, shader contracts, and the binary command protocol.
 
@@ -21,7 +22,7 @@ See [docs/architecture.md](docs/architecture.md) for atlas layouts, shader contr
 
 | Area | Supported |
 | --- | --- |
-| **Primitives** | Clipping `Frame` (with optional checkerboard), `Rect` (4 independent corner radii), `Ellipse`, `Path` (lines, quadratic & cubic Béziers, holes) |
+| **Primitives** | Clipping `Frame` (with optional corner radii and checkerboard), `Group` with isolated opacity, `Image` (UV crop, smooth or pixelated), `Rect` (4 independent corner radii), `Ellipse`, `Path` (lines, quadratic & cubic Béziers, holes) |
 | **Fills** | Solid RGBA, linear gradients, radial gradients with focal point and `gradientTransform`, `nonzero` and `evenodd` fill rules |
 | **Strokes** | `center`, `inside`, and `outside` alignment; `miter`, `round`, and `bevel` joins; `butt`, `round`, and `square` caps |
 | **Camera & queries** | Screen/world transforms, zoom-at-cursor, `fitScene`, frustum culling, exact SDF/winding `hitTest`, marquee `queryRect` |

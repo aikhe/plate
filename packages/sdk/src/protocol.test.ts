@@ -22,6 +22,7 @@ describe('BatchBuilder', () => {
         .upsertFrame(2 ** 40, {
           width: 100,
           height: 50,
+          cornerRadius: [4, 3, 2, 1],
           background: '#fff',
           clip: true,
           opacity: 0.5,
@@ -51,7 +52,18 @@ describe('BatchBuilder', () => {
           fill: { type: 'solid', color: [1, 0, 0, 1] },
         })
         .setTransform(2, Affine2D.translate(7, 8))
-        .remove(3),
+        .remove(3)
+        .upsertImage(5, {
+          parent: 6,
+          zOrder: 1,
+          opacity: 0.5,
+          imageId: 0x01020304,
+          width: 64,
+          height: 32,
+          uv: [0.25, 0, 1, 0.5],
+          pixelated: true,
+        })
+        .upsertGroup(6, { zOrder: 2, opacity: 0.5 }),
     );
 
     // prettier-ignore
@@ -66,14 +78,36 @@ describe('BatchBuilder', () => {
       5, 0, 0, 0,  0, 1, 2, 3,  4, 0, 0, 0,
       5, 0, 0, 0,  2, 0, 0, 0, 0, 0, 0, 0,
       6, 0, 0, 0,  3, 0, 0, 0, 0, 0, 0, 0,
+      8, 1 | 32, 0, 0,     0, 0, 0, 0,  1, 0, 0, 0,          5, 0, 0, 0, 0, 0, 0, 0,  6, 0, 0, 0, 0, 0, 0, 0,
+      // image_id
+      4, 3, 2, 1,
+      9, 1, 0, 0,          0, 0, 0, 0,  2, 0, 0, 0,          6, 0, 0, 0, 0, 0, 0, 0,  0, 0, 0, 0, 0, 0, 0, 0,
     ]);
     // prettier-ignore
     expect(floats).toEqual([
-      ...IDENTITY, 0.5,  100, 50, 1, 1, 1, 1,
+      ...IDENTITY, 0.5,  100, 50, 1, 1, 1, 1, 4, 3, 2, 1,
       ...IDENTITY, 0.5,  10, 20, 1, 2, 3, 4,  ...RED,  2, 1, 1, 2, 8, ...RED,
       ...IDENTITY, 0.5,  5, 6,
       ...IDENTITY, 0.5,  0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13,  ...RED,
       1, 0, 0, 1, 7, 8,
+      ...IDENTITY, 0.5,  64, 32, 0.25, 0, 1, 0.5,
+      ...IDENTITY, 0.5,
+    ]);
+  });
+
+  test('leaves out what images, groups, and frames do not need', () => {
+    const { ops, floats } = encode((batch) =>
+      batch
+        .upsertImage(1, { imageId: 0xffffffff, width: 2, height: 3 })
+        .upsertGroup(2)
+        .upsertFrame(3, { width: 4, height: 5, cornerRadius: 6 }),
+    );
+    expect([ops[1], ops.slice(28, 32), ops.length]).toEqual([1, [255, 255, 255, 255], 88]);
+    // prettier-ignore
+    expect(floats).toEqual([
+      ...IDENTITY, 1,  2, 3, 0, 0, 1, 1,
+      ...IDENTITY, 1,
+      ...IDENTITY, 1,  4, 5, 0, 0, 0, 0, 6, 6, 6, 6,
     ]);
   });
 
@@ -152,6 +186,10 @@ describe('BatchBuilder', () => {
     for (const id of [0, -1, 1.5, Number.NaN, 2 ** 53]) {
       expect(() => batch.remove(id)).toThrow(RangeError);
     }
+    for (const imageId of [-1, 1.5, Number.NaN, 2 ** 32]) {
+      expect(() => batch.upsertImage(1, { ...size, imageId })).toThrow(RangeError);
+    }
+    expect(() => batch.upsertImage(0, { ...size, imageId: 1 })).toThrow(RangeError);
     expect(() => batch.upsertRect(1, { ...size, parent: 0 })).toThrow(RangeError);
     expect(() => batch.upsertRect(1, { ...size, fill: 'red' })).toThrow(TypeError);
     expect(() => batch.upsertFrame(1, { ...size, background: 'red' })).toThrow(TypeError);

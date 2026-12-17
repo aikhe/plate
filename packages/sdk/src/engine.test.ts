@@ -10,6 +10,8 @@ class FakeWebGl {
   programCount = 0;
   /** `FRAMEBUFFER_COMPLETE` */
   framebufferStatus = 0x8cd5;
+  /** Image uploads: the source, or the size of raw ones. */
+  uploads: unknown[] = [];
 }
 
 /** Answers every WebGL call with something truthy, unless `FakeWebGl` defines it. */
@@ -20,6 +22,13 @@ const createContext = () => {
       if (key === 'isContextLost') return () => target.isLost;
       if (key === 'getParameter') return () => 4096;
       if (key === 'checkFramebufferStatus') return () => target.framebufferStatus;
+      if (key === 'texImage2D') {
+        return (...args: unknown[]) => {
+          // Data textures are allocated without pixels.
+          const source = args.at(-1);
+          if (source != null) target.uploads.push(args.length > 6 ? args.slice(3, 5) : source);
+        };
+      }
       if (key === 'createProgram') return () => ({ id: ++target.programCount });
       if (key === 'drawingBufferWidth' || key === 'drawingBufferHeight') return 100;
       return () => ({});
@@ -167,6 +176,64 @@ describe('PlateEngine', () => {
     });
   });
 
+  test('draws images once they are uploaded', async () => {
+    const { canvas, state } = createCanvas();
+    const engine = await createPlateEngine(canvas, { dpr: 1 });
+    engine.upsertImage(1, { imageId: 7, width: 10, height: 10 });
+    expect(engine.hitTest(5, 5)).toBe(1);
+    expect(engine.render()).toMatchObject({ drawCalls: 0, visibleNodes: 1 });
+
+    const raw = { width: 2, height: 1, data: new Uint8Array(8) };
+    engine.uploadImage(7, raw);
+    expect(engine.render().drawCalls).toBe(1);
+    const element = { naturalWidth: 4, naturalHeight: 4, width: 0, height: 0 };
+    engine.uploadImage(7, element as unknown as HTMLImageElement);
+    expect(state.uploads).toEqual([[2, 1], element]);
+
+    const unloaded = { ...element, naturalWidth: 0 } as unknown as HTMLImageElement;
+    expect(() => engine.uploadImage(8, unloaded)).toThrow('0x4 is not between 1 and 4096');
+    expect(() => engine.uploadImage(8, { ...raw, width: 3 })).toThrow('needs 12 bytes, got 8');
+    expect(() => engine.uploadImage(-1, raw)).toThrow(RangeError);
+
+    engine.removeImage(7);
+    expect(engine.render().drawCalls).toBe(0);
+    engine.dispose();
+  });
+
+  test('refills layers when an image changes', async () => {
+    const engine = await createPlateEngine(createCanvas().canvas, { dpr: 1 });
+    engine.batch((batch) => {
+      for (let id = 1; id <= 2000; id++) {
+        batch.upsertImage(id, { imageId: 1, width: 10, height: 10 });
+      }
+    });
+    const pixel = { width: 1, height: 1, data: new Uint8Array(4) };
+    engine.uploadImage(1, pixel);
+    expect(engine.render().drawCalls).toBe(2);
+    expect(engine.render().drawCalls).toBe(1);
+    engine.uploadImage(1, pixel);
+    expect(engine.render().drawCalls).toBe(2);
+    expect(engine.render().drawCalls).toBe(1);
+    engine.dispose();
+  });
+
+  test('only isolates faded groups with several children', async () => {
+    const engine = await createPlateEngine(createCanvas().canvas, { dpr: 1 });
+    const size = { width: 10, height: 10, fill: '#000' };
+    engine.upsertGroup(1, { opacity: 0.5 });
+    engine.upsertRect(2, { ...size, parent: 1 });
+    expect(engine.render().drawCalls).toBe(1);
+    engine.upsertRect(3, { ...size, parent: 1 });
+    // One for both children, and one to copy them.
+    expect(engine.render().drawCalls).toBe(2);
+    engine.upsertGroup(1);
+    expect(engine.render().drawCalls).toBe(1);
+    expect(engine.hitTest(5, 5)).toBe(3);
+    expect(engine.remove(1)).toBe(true);
+    expect(engine.nodeCount()).toBe(0);
+    engine.dispose();
+  });
+
   test('applies all of a batch or nothing', async () => {
     const engine = await createPlateEngine(createCanvas().canvas, { dpr: 1 });
     engine.upsertRect(1, { width: 1, height: 1 });
@@ -187,8 +254,14 @@ describe('PlateEngine', () => {
     const { canvas, state } = createCanvas();
     const engine = await createPlateEngine(canvas, { dpr: 1 });
     engine.upsertRect(1, { width: 10, height: 10, fill: '#000' });
+    const image = { width: 1, height: 1, data: new Uint8Array(4) };
+    engine.uploadImage(1, image);
+    engine.uploadImage(2, image);
+    engine.removeImage(2);
+    engine.upsertImage(2, { imageId: 1, width: 10, height: 10 });
     engine.render();
     const { programCount } = state;
+    state.uploads = [];
 
     // The app renders nothing in between, so the events have to do all the work.
     state.isLost = true;
@@ -199,7 +272,8 @@ describe('PlateEngine', () => {
     state.isLost = false;
     canvas.dispatchEvent(new Event('webglcontextrestored'));
     expect(state.programCount).toBe(programCount * 2);
-    expect(engine.render()).toMatchObject({ drawCalls: 1, gpuUploads: 0 });
+    expect(state.uploads).toEqual([[1, 1]]);
+    expect(engine.render()).toMatchObject({ drawCalls: 2, gpuUploads: 0 });
     engine.dispose();
   });
 

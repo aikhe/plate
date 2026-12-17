@@ -1,5 +1,5 @@
 import initWasm, { PlateWasmEngine } from '../wasm/plate_wasm.js';
-import { BatchBuilder } from './protocol.js';
+import { BatchBuilder, checkImageId } from './protocol.js';
 import {
   parseColor,
   type Affine2D,
@@ -8,6 +8,10 @@ import {
   type EllipseOptions,
   type FrameOptions,
   type GridOptions,
+  type GroupOptions,
+  type ImageId,
+  type ImageOptions,
+  type ImageSource,
   type NodeId,
   type PathOptions,
   type RectOptions,
@@ -58,6 +62,8 @@ export async function createPlateEngine(
 export class PlateEngine {
   readonly canvas: HTMLCanvasElement;
   #wasm: PlateWasmEngine | null;
+  /** What was uploaded, to do it again after the GPU context was lost. */
+  #images = new Map<ImageId, ImageSource>();
 
   /** Needs the WASM module to be loaded, which {@link createPlateEngine} takes care of. */
   constructor(canvas: HTMLCanvasElement, options: PlateEngineOptions) {
@@ -121,9 +127,10 @@ export class PlateEngine {
   }
 
   /**
-   * Turn on while the user pans or zooms. Very dense scenes may then be drawn from a stretched
+   * Turn on while the user pans or zooms. Scenes that are slow to draw may then come from a stretched
    * copy, which keeps frames smooth but is blurry. Turn off and `render` once more when the camera
-   * rests. Scenes with fewer shapes are always sharp.
+   * rests. That goes for thousands of shapes, and for paths covering the screen several times. All
+   * other scenes are always sharp.
    */
   setInteractive(interactive: boolean): void {
     this.#engine.set_interactive(interactive);
@@ -136,6 +143,26 @@ export class PlateEngine {
    */
   setActiveNodes(ids: readonly NodeId[]): void {
     this.#engine.set_active_nodes(Float64Array.from(ids));
+  }
+
+  /**
+   * Adds or replaces an image for `upsertImage`. Any number of nodes can show it. Throws when it is
+   * not loaded yet, larger than the GPU allows, or from another origin without CORS.
+   *
+   * The engine holds on to `source` and uploads it again if the GPU context is lost, so do not
+   * change it or close an `ImageBitmap` while the image is in use. Images outlive `clear`.
+   */
+  uploadImage(imageId: ImageId, source: ImageSource): void {
+    checkImageId(imageId);
+    this.#upload(imageId, source);
+    this.#images.set(imageId, source);
+  }
+
+  /** Frees an image. Nodes showing it stay, but draw nothing until it is uploaded again. */
+  removeImage(imageId: ImageId): void {
+    checkImageId(imageId);
+    this.#engine.remove_image(imageId);
+    this.#images.delete(imageId);
   }
 
   /** Adds or replaces a frame. */
@@ -158,6 +185,16 @@ export class PlateEngine {
     this.batch((batch) => batch.upsertPath(id, options));
   }
 
+  /** Adds or replaces an image node. The image itself comes from `uploadImage`. */
+  upsertImage(id: NodeId, options: ImageOptions): void {
+    this.batch((batch) => batch.upsertImage(id, options));
+  }
+
+  /** Adds or replaces a group, which other nodes join with `parent`. */
+  upsertGroup(id: NodeId, options: GroupOptions = {}): void {
+    this.batch((batch) => batch.upsertGroup(id, options));
+  }
+
   /** Moves a node. Returns whether anything changed. */
   setTransform(id: NodeId, transform: Affine2D): boolean {
     return this.#engine.set_node_transform(id, [...transform]);
@@ -168,7 +205,7 @@ export class PlateEngine {
     return this.#engine.remove_node(id);
   }
 
-  /** Removes every node. */
+  /** Removes every node. Uploaded images stay. */
   clear(): void {
     this.#engine.clear();
   }
@@ -216,6 +253,7 @@ export class PlateEngine {
     const wasm = this.#wasm;
     if (!wasm) return;
     this.#wasm = null;
+    this.#images.clear();
     this.canvas.removeEventListener('webglcontextlost', this.#onContextLost);
     this.canvas.removeEventListener('webglcontextrestored', this.#onContextRestored);
     // Consumes the Rust engine, so it must never run twice.
@@ -225,6 +263,22 @@ export class PlateEngine {
   get #engine(): PlateWasmEngine {
     if (!this.#wasm) throw new Error('This PlateEngine has been disposed');
     return this.#wasm;
+  }
+
+  #upload(imageId: ImageId, source: ImageSource) {
+    const engine = this.#engine;
+    if ('data' in source) {
+      const { width, height, data } = source;
+      const bytes = new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
+      engine.upload_image_rgba(imageId, width, height, bytes);
+    } else {
+      // The layout size of an image element says nothing about its pixels.
+      const [width, height] =
+        'naturalWidth' in source
+          ? [source.naturalWidth, source.naturalHeight]
+          : [source.width, source.height];
+      engine.upload_image_source(imageId, width, height, source);
+    }
   }
 
   /**
@@ -238,6 +292,14 @@ export class PlateEngine {
 
   /** Uploads everything to the new context. */
   #onContextRestored = () => {
+    for (const [imageId, source] of this.#images) {
+      try {
+        this.#upload(imageId, source);
+      } catch (error) {
+        // One closed bitmap must not take the rest of the scene with it.
+        console.warn(`Plate could not restore image ${imageId}`, error);
+      }
+    }
     this.render();
   };
 }

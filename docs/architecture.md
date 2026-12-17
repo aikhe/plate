@@ -5,7 +5,7 @@ This document summarizes the GPU data layouts, rendering passes, and caching str
 ## 1. Scene & Incremental Spatial Index
 
 - **Monotonic IDs:** `NodeId(u64)` is never reused (`0` is reserved for "no node"). JS callers supply positive safe integers (`<= 2^53 - 1`).
-- **Coordinate conventions:** `Frame` and `Rect` occupy `[0..width, 0..height]` in local space; `Ellipse` is centered at `(0, 0)` with radii `(rx, ry)`; `Camera` `(x, y)` is the world point at the viewport's top-left in CSS pixels.
+- **Coordinate conventions:** `Frame`, `Rect`, and `Image` occupy `[0..width, 0..height]` in local space; `Ellipse` is centered at `(0, 0)` with radii `(rx, ry)`; `Camera` `(x, y)` is the world point at the viewport's top-left in CSS pixels.
 - **Incremental transforms:** Calling `Scene::set_transform` on an already-laid-out scene updates only the moved node's subtree and refits its leaf/ancestor AABBs in [spatial_index.rs](../crates/plate-scene/src/spatial_index.rs) without rebuilding the full layout or BVH.
 
 ## 2. GPU Texture Atlases
@@ -25,12 +25,20 @@ All passes blend with `gl.blendFunc(ONE, ONE_MINUS_SRC_ALPHA)` over premultiplie
 - **Grid** ([grid.frag](../crates/plate-webgl2/src/shaders/grid.frag)): Procedural zoom-adaptive dot or line grid that smoothly fades between subdivision levels.
 - **SDF** ([sdf.frag](../crates/plate-webgl2/src/shaders/sdf.frag)): Instanced frames (including procedural checkerboards), rects (arbitrary CSS-fitted 4-corner radii), and ellipses with fill and `inside`/`center`/`outside` stroke in one instance.
 - **Slug** ([slug.frag](../crates/plate-webgl2/src/shaders/slug.frag)): Instanced path fills (`nonzero` / `evenodd`) and expanded strokes using the numerically safe quadratic root solver ported from [bezier.rs](../crates/plate-math/src/bezier.rs). One-sided path strokes mask analytically against fill coverage in the shader.
-- **Mask** ([mask.frag](../crates/plate-webgl2/src/shaders/mask.frag)): Stencil mask for rotated clipping frames (axis-aligned frames use `gl.scissor`).
+- **Image** ([image.frag](../crates/plate-webgl2/src/shaders/image.frag)): Instanced quads, batched by texture, with a UV crop and analytic edges. Textures are premultiplied on upload and mipmapped. Pixelated images fetch single texels instead of filtering.
+- **Mask** ([mask.frag](../crates/plate-webgl2/src/shaders/mask.frag)): Stencil mask for rotated and rounded clipping frames (square, axis-aligned frames use `gl.scissor`). Stencil edges are not antialiased.
+- **Blit** ([blit.frag](../crates/plate-webgl2/src/shaders/blit.frag)): Copies layers to the screen, and faded groups to what is below them.
+
+### Isolated opacity
+
+A `Frame` or `Group` with an opacity between 0 and 1 fades as a whole. [draw_list.rs](../crates/plate-webgl2/src/draw_list.rs) wraps its content in `PushGroup` and `PopGroup`, and the renderer draws what is between them into a buffer from [scratch.rs](../crates/plate-webgl2/src/scratch.rs), then copies that back with the group's opacity. Groups with fewer than two visible items are resolved while building the list, so they cost no buffer and do not split batches.
+
+Scratch buffers show the same view as their target, so clips and cameras need no special cases. Only the group's bounds are cleared and copied. There is one buffer per nesting level, freed when a frame does not need it.
 
 ## 4. Caching Layers
 
-- **Viewport & whole-scene FBO cache** ([cache_fbo.rs](../crates/plate-webgl2/src/cache_fbo.rs)): Activates when `>= 1,500` shapes are visible. Caches the whole scene when it fits inside `3072 px`, or a viewport runway otherwise, keeping a low-res whole-scene fallback so fast pans past the runway never flash blank space. `setInteractive(true)` blits smoothly during continuous zoom and snaps crisp when `setInteractive(false)` settles.
-- **3-layer drag sandwich** ([sandwich.rs](../crates/plate-webgl2/src/sandwich.rs)): When `setActiveNodes` is non-empty on a dense scene, static nodes below and above the active selection bake once into `below` and `above` FBOs. Small active sets render live between them; dense active subtrees (like dragging an entire artboard frame) bake once into a `moving` FBO and blit with the live offset.
+- **Viewport & whole-scene FBO cache** ([cache_fbo.rs](../crates/plate-webgl2/src/cache_fbo.rs)): Activates when `>= 1,500` shapes are visible, or when the bounds of visible paths cover the viewport `>= 2.5` times, since every Slug fragment walks curves. Uploading or removing an image refills it. Caches the whole scene when it fits inside `3072 px`, or a viewport runway otherwise, keeping a low-res whole-scene fallback so fast pans past the runway never flash blank space. `setInteractive(true)` blits smoothly during continuous zoom and snaps crisp when `setInteractive(false)` settles.
+- **3-layer drag sandwich** ([sandwich.rs](../crates/plate-webgl2/src/sandwich.rs)): When `setActiveNodes` is non-empty on a dense scene, static nodes below and above the active selection bake once into `below` and `above` FBOs. Small active sets render live between them; dense active subtrees (like dragging an entire artboard frame) bake once into a `moving` FBO and blit with the live offset. Faded groups around an active node are never split between copies, so all of their content renders live with it.
 
 ## 5. Binary Command Buffer
 
