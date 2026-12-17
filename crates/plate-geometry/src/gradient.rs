@@ -6,44 +6,70 @@ use plate_scene::GradientStop;
 /// Texels per gradient ramp.
 pub const GRADIENT_WIDTH: u32 = 256;
 
-const ROW_BYTES: usize = GRADIENT_WIDTH as usize * 4;
+/// Gradient ramps packed side by side in each texture row.
+pub const GRADIENT_COLS: u32 = 16;
 
-/// `RGBA8` texture with one gradient ramp per row. Identical ramps share a row.
+/// Texture width in texels (`GRADIENT_WIDTH * GRADIENT_COLS`).
+pub const GRADIENT_ATLAS_WIDTH: u32 = GRADIENT_WIDTH * GRADIENT_COLS;
+
+const RAMP_BYTES: usize = GRADIENT_WIDTH as usize * 4;
+const ROW_BYTES: usize = GRADIENT_ATLAS_WIDTH as usize * 4;
+
+/// `RGBA8` texture packing [`GRADIENT_COLS`] gradient ramps per row. Identical ramps share an index.
 ///
 /// Colors mix in straight RGBA like SVG and Canvas, then store premultiplied so linear filtering
-/// does not bleed the color of transparent stops. Texel `i` holds offset `i / 255`, so sample at
-/// `u = (t * 255 + 0.5) / 256`.
+/// does not bleed the color of transparent stops. Each row is padded to [`GRADIENT_ATLAS_WIDTH`]
+/// texels for direct upload.
 #[derive(Clone, Debug, Default)]
 pub struct GradientAtlas {
     data: Vec<u8>,
-    rows: HashMap<Vec<u8>, u32>,
+    count: u32,
+    indices: HashMap<Vec<u8>, u32>,
     dirty: bool,
 }
 
 impl GradientAtlas {
-    /// Adds a ramp and returns its row.
+    /// Adds a ramp and returns its index (`col = index % GRADIENT_COLS`, `row = index / GRADIENT_COLS`).
     ///
     /// Offsets follow SVG: they are clamped to `0..=1`, and to at least the previous offset. No
     /// stops gives a transparent ramp.
     pub fn pack(&mut self, stops: &[GradientStop]) -> u32 {
         let ramp = bake_ramp(stops);
-        if let Some(row) = self.rows.get(&ramp) {
-            return *row;
+        if let Some(&index) = self.indices.get(&ramp) {
+            return index;
         }
-        let row = self.height();
-        self.data.extend_from_slice(&ramp);
-        self.rows.insert(ramp, row);
+        let index = self.count;
+        self.count += 1;
+        let row = (index / GRADIENT_COLS) as usize;
+        let col = (index % GRADIENT_COLS) as usize;
+        let needed = (row + 1) * ROW_BYTES;
+        if self.data.len() < needed {
+            self.data.resize(needed, 0);
+        }
+        let start = row * ROW_BYTES + col * RAMP_BYTES;
+        self.data[start..start + RAMP_BYTES].copy_from_slice(&ramp);
+        self.indices.insert(ramp, index);
         self.dirty = true;
-        row
+        index
     }
 
-    /// Normalized V coordinate of a row's center. Changes whenever a row is added, so compute it
-    /// after packing or use `texelFetch` with the row index.
-    pub fn row_v(&self, row: u32) -> f32 {
+    /// Number of unique ramps stored.
+    pub fn len(&self) -> u32 {
+        self.count
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.count == 0
+    }
+
+    /// Normalized V coordinate of a ramp's row center. Changes whenever a new row is added, so
+    /// compute it after packing or use `texelFetch` with the ramp index.
+    pub fn row_v(&self, index: u32) -> f32 {
+        let row = index / GRADIENT_COLS;
         (row as f32 + 0.5) / self.height().max(1) as f32
     }
 
-    /// Data for `GRADIENT_WIDTH` by [`GradientAtlas::height`] texels.
+    /// Data for [`GRADIENT_ATLAS_WIDTH`] by [`GradientAtlas::height`] texels.
     pub fn data(&self) -> &[u8] {
         &self.data
     }
@@ -61,10 +87,11 @@ impl GradientAtlas {
         self.dirty = false;
     }
 
-    /// Drops every ramp. All rows become invalid.
+    /// Drops every ramp. All indices become invalid.
     pub fn reset(&mut self) {
         self.data.clear();
-        self.rows.clear();
+        self.count = 0;
+        self.indices.clear();
         self.dirty = true;
     }
 }
@@ -115,8 +142,10 @@ mod tests {
         GradientStop { position, color }
     }
 
-    fn texel(atlas: &GradientAtlas, row: u32, x: usize) -> [u8; 4] {
-        let start = row as usize * ROW_BYTES + x * 4;
+    fn texel(atlas: &GradientAtlas, index: u32, x: usize) -> [u8; 4] {
+        let row = (index / GRADIENT_COLS) as usize;
+        let col = (index % GRADIENT_COLS) as usize;
+        let start = row * ROW_BYTES + col * RAMP_BYTES + x * 4;
         atlas.data()[start..start + 4].try_into().unwrap()
     }
 
@@ -124,14 +153,39 @@ mod tests {
     fn ramps_interpolate_between_stops() {
         let mut atlas = GradientAtlas::default();
         atlas.pack(&[stop(0.0, RED)]);
-        let row = atlas.pack(&[stop(0.2, RED), stop(0.6, BLUE), stop(1.0, Color::WHITE)]);
-        assert_eq!((row, atlas.height(), atlas.row_v(row)), (1, 2, 0.75));
-        assert_eq!(texel(&atlas, row, 0), [255, 0, 0, 255]);
-        assert_eq!(texel(&atlas, row, 51), [255, 0, 0, 255]);
-        let [r, g, b, a] = texel(&atlas, row, 102);
+        let index = atlas.pack(&[stop(0.2, RED), stop(0.6, BLUE), stop(1.0, Color::WHITE)]);
+        assert_eq!(
+            (index, atlas.len(), atlas.height(), atlas.row_v(index)),
+            (1, 2, 1, 0.5)
+        );
+        assert_eq!(texel(&atlas, index, 0), [255, 0, 0, 255]);
+        assert_eq!(texel(&atlas, index, 51), [255, 0, 0, 255]);
+        let [r, g, b, a] = texel(&atlas, index, 102);
         assert!(r.abs_diff(128) <= 1 && g == 0 && b.abs_diff(128) <= 1 && a == 255);
-        assert_eq!(texel(&atlas, row, 153), [0, 0, 255, 255]);
-        assert_eq!(texel(&atlas, row, 255), [255; 4]);
+        assert_eq!(texel(&atlas, index, 153), [0, 0, 255, 255]);
+        assert_eq!(texel(&atlas, index, 255), [255; 4]);
+    }
+
+    #[test]
+    fn wraps_to_next_row_after_gradient_cols() {
+        let mut atlas = GradientAtlas::default();
+        for i in 0..=GRADIENT_COLS {
+            let color = Color::from_rgba8(i as u8 * 10, 0, 255 - i as u8 * 10, 255);
+            let idx = atlas.pack(&[stop(0.0, color)]);
+            assert_eq!(idx, i);
+        }
+        assert_eq!(atlas.len(), GRADIENT_COLS + 1);
+        assert_eq!(atlas.height(), 2);
+        assert_eq!(atlas.data().len(), 2 * ROW_BYTES);
+        assert_eq!(atlas.row_v(GRADIENT_COLS), 0.75);
+        let expected = Color::from_rgba8(
+            GRADIENT_COLS as u8 * 10,
+            0,
+            255 - GRADIENT_COLS as u8 * 10,
+            255,
+        )
+        .to_rgba8();
+        assert_eq!(texel(&atlas, GRADIENT_COLS, 0), expected);
     }
 
     #[test]

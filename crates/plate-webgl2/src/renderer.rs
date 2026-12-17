@@ -1,5 +1,5 @@
 use js_sys::{Object, Reflect};
-use plate_geometry::{ATLAS_WIDTH, GRADIENT_WIDTH};
+use plate_geometry::{ATLAS_WIDTH, GRADIENT_ATLAS_WIDTH};
 use plate_math::{Aabb, Color};
 use plate_scene::{Camera, Scene};
 use wasm_bindgen::{JsCast, JsValue};
@@ -275,7 +275,7 @@ impl Gpu {
             no_attributes: create_layout(gl)?,
             curves: DataTexture::new(gl, ATLAS_WIDTH)?,
             bands: DataTexture::new(gl, ATLAS_WIDTH)?,
-            gradients: DataTexture::new(gl, GRADIENT_WIDTH)?,
+            gradients: DataTexture::new(gl, GRADIENT_ATLAS_WIDTH)?,
         })
     }
 

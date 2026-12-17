@@ -7,9 +7,10 @@ use plate_scene::{FillRule, GradientStop, NodeId, PathCmd, PathData, Scene, Stro
 /// Curves may be off by this many device pixels.
 const PIXEL_TOLERANCE: f32 = 0.15;
 
-/// Rows a Slug texture may fill before old shapes are thrown out. Takes 32 MB.
-const MIN_SLUG_ROWS: u32 = 512;
-const MIN_GRADIENT_ROWS: u32 = 1024;
+/// Rows a Slug texture may fill before old shapes are thrown out.
+const MIN_SLUG_ROWS: u32 = 2048;
+/// Rows a gradient atlas (16 ramps/row) may fill before old ramps are thrown out.
+const MIN_GRADIENT_ROWS: u32 = 256;
 
 /// Which paint of a node a gradient belongs to.
 #[derive(Clone, Copy, Debug)]

@@ -41,7 +41,7 @@ mod tests {
         Attribute, Instance, SdfInstance, SlugInstance, FLAG_CHECKERBOARD, FLAG_ELLIPSE,
         INFO_EVEN_ODD, INFO_PRESENT,
     };
-    use plate_geometry::{ATLAS_WIDTH, GRADIENT_WIDTH};
+    use plate_geometry::{ATLAS_WIDTH, GRADIENT_COLS, GRADIENT_WIDTH};
     use plate_math::{ROOT_FIRST, ROOT_SECOND};
 
     /// What follows `prefix` on every line starting with it.
@@ -110,6 +110,7 @@ mod tests {
         for constant in [
             format!("FLAG_ELLIPSE = {FLAG_ELLIPSE}u"),
             format!("FLAG_CHECKERBOARD = {FLAG_CHECKERBOARD}u"),
+            format!("GRADIENT_COLS = {GRADIENT_COLS}u"),
             format!("* {}.0;", GRADIENT_WIDTH - 1),
         ] {
             assert!(SDF.fragment.contains(&constant), "{constant}");

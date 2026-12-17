@@ -629,22 +629,23 @@ mod tests {
         let mut scene = Scene::new();
         let mut list = DrawList::default();
         let id = scene.insert(triangle(true));
-        for i in 0..1500u16 {
+        let row_limit = 64;
+        for i in 0..1200u16 {
             let stop = |position, color| GradientStop { position, color };
             let paint = Paint::LinearGradient(LinearGradient {
                 start: Vec2::ZERO,
                 end: Vec2::new(1.0, 0.0),
                 stops: vec![
-                    stop(f32::from(i) / 1500.0, Color::BLACK),
+                    stop(f32::from(i) / 1200.0, Color::BLACK),
                     stop(1.0, Color::WHITE),
                 ],
                 transform: Affine2D::identity(),
             });
             scene.update(id, |node| node.fill = Some(paint));
-            list.update(&mut scene, &camera(), LIMIT);
+            list.update(&mut scene, &camera(), row_limit);
         }
         assert_eq!(list.cache.epoch(), 1);
-        assert!(list.cache.gradients.height() < 1024);
+        assert!(list.cache.gradients.height() < row_limit);
         assert_eq!((list.slug.len(), list.cache.slug.curves.len()), (1, 6));
     }
 }

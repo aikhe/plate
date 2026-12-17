@@ -7,14 +7,18 @@ const uint PAINT_RADIAL = 2u;
 const uint STROKE_INSIDE = 1u;
 const uint STROKE_OUTSIDE = 2u;
 
-// One premultiplied ramp per row. Rows get added over time, so this fetches by row index.
+// Premultiplied ramps packed 16 per row (256 texels each, 4096 texels wide).
 uniform highp sampler2D u_gradients;
 
-vec4 gradient_color(uint row, float t) {
+const uint GRADIENT_COLS = 16u;
+
+vec4 gradient_color(uint index, float t) {
   float x = clamp(t, 0.0, 1.0) * 255.0;
   int left = int(x);
-  vec4 from = texelFetch(u_gradients, ivec2(left, row), 0);
-  vec4 to = texelFetch(u_gradients, ivec2(min(left + 1, 255), row), 0);
+  int base = int(index % GRADIENT_COLS) * 256;
+  int row = int(index / GRADIENT_COLS);
+  vec4 from = texelFetch(u_gradients, ivec2(base + left, row), 0);
+  vec4 to = texelFetch(u_gradients, ivec2(base + min(left + 1, 255), row), 0);
   return mix(from, to, x - float(left));
 }
 
