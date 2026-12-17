@@ -1,5 +1,6 @@
 [package]
 name = "plate-scene"
+description = "Retained 2D scene graph, camera, SDF math, and incremental BVH spatial index for Plate"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

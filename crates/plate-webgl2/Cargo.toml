@@ -1,5 +1,6 @@
 [package]
 name = "plate-webgl2"
+description = "Instanced WebGL2 renderer with Slug Bézier curves, SDF primitives, and FBO caching for Plate"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

@@ -108,6 +108,21 @@ canvas.addEventListener('wheel', (event) => {
 });
 ```
 
+When dragging or editing a selection inside a dense scene, mark the moving nodes active so static layers below and above them stay cached in offscreen textures:
+
+```ts
+// On drag start
+engine.setActiveNodes([selectedId]);
+
+// On pointermove
+engine.setTransform(selectedId, nextTransform);
+engine.render();
+
+// On drag end
+engine.setActiveNodes([]);
+engine.render();
+```
+
 A lost WebGL context restores itself and redraws.
 
 ## Loading the WASM file

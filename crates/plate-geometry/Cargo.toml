@@ -1,5 +1,6 @@
 [package]
 name = "plate-geometry"
+description = "Slug GPU curve/band atlas packer, gradient ramp atlas, and stroke expander for Plate"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

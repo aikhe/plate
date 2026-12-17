@@ -1,5 +1,6 @@
 [package]
 name = "plate-math"
+description = "2D vector math, affine transforms, colors, and Bézier curve primitives for Plate"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
