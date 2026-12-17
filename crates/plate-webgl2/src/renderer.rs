@@ -1,18 +1,21 @@
+use std::collections::HashSet;
+
 use js_sys::{Object, Reflect};
 use plate_geometry::{ATLAS_WIDTH, GRADIENT_ATLAS_WIDTH};
 use plate_math::{Aabb, Color, Vec2};
-use plate_scene::{Camera, Scene};
+use plate_scene::{Camera, NodeId, ResolvedNode, Scene};
 use wasm_bindgen::{JsCast, JsValue};
 use web_sys::{
     HtmlCanvasElement, WebGl2RenderingContext as Gl, WebGlUniformLocation, WebGlVertexArrayObject,
 };
 
 use crate::cache_fbo::{Frame, LayerKind, LayerPlanner, LayerTarget, LayerView, Source};
-use crate::draw_list::{BatchKind, Clip, ClipMask, DrawList, Slack};
+use crate::draw_list::{BatchKind, ClipMask, DrawList, Slack};
 use crate::geometry_cache::GeometryCache;
 use crate::gl::{create_layout, DataTexture, InstanceBuffer, Program, RendererError};
 use crate::grid::{Grid, GridLevel, GridStyle};
 use crate::instance::{matrix_of, SdfInstance, SlugInstance};
+use crate::sandwich::{Middle, Plan, Sandwich};
 use crate::shaders;
 
 const CURVES_UNIT: u32 = 0;
@@ -20,12 +23,17 @@ const BANDS_UNIT: u32 = 1;
 const GRADIENTS_UNIT: u32 = 2;
 const LAYER_UNIT: u32 = 3;
 
+// Indices into `Gpu::slices`.
+const BELOW: usize = 0;
+const MOVING: usize = 1;
+const ABOVE: usize = 2;
+
 /// What one frame took to draw.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct RenderStats {
-    /// Includes the grid, stencil masks, and copied layers.
+    /// Includes the grid, stencil masks, and everything copied.
     pub draw_calls: u32,
-    /// Nodes touching the viewport.
+    /// Nodes touching the viewport. Not counted again while a lot of active nodes move as one.
     pub visible_nodes: u32,
     /// Rectangles, ellipses, and frames sent to the GPU, including some just off screen.
     pub sdf_instances: u32,
@@ -63,6 +71,9 @@ pub struct WebGl2Renderer {
     /// Gone while the context is lost.
     gpu: Option<Gpu>,
     list: DrawList,
+    sandwich: Sandwich,
+    /// Last known number of nodes on screen.
+    visible_nodes: usize,
     max_texture_size: u32,
     interactive: bool,
     pub background: Color,
@@ -100,6 +111,8 @@ impl WebGl2Renderer {
             canvas,
             gl,
             list: DrawList::default(),
+            sandwich: Sandwich::default(),
+            visible_nodes: 0,
             max_texture_size,
             interactive: false,
             background: Color::TRANSPARENT,
@@ -126,6 +139,13 @@ impl WebGl2Renderer {
         self.interactive = interactive;
     }
 
+    /// Names the nodes the user is dragging or editing, which keeps dense scenes fast: whatever is
+    /// below and above those nodes and their descendants is drawn once, and copied until something
+    /// else changes. Pass none when done. Unknown nodes are ignored.
+    pub fn set_active_nodes(&mut self, ids: &[NodeId]) {
+        self.sandwich.set_active(ids);
+    }
+
     /// Draws a frame. Consumes the scene's dirty flags, so use one renderer per scene.
     pub fn render(&mut self, scene: &mut Scene, camera: &Camera) -> RenderStats {
         let gl = &self.gl;
@@ -136,6 +156,7 @@ impl WebGl2Renderer {
         let restored = self.gpu.is_none();
         if restored {
             self.gpu = Gpu::new(gl).ok();
+            self.sandwich.restart();
         }
         let Some(gpu) = &mut self.gpu else {
             return RenderStats::default();
@@ -146,22 +167,40 @@ impl WebGl2Renderer {
             height: gl.drawing_buffer_height(),
             camera,
         };
-        let visible_nodes = scene.count_visible(camera.visible_world_aabb());
-        let source = gpu.planner.plan(&Frame {
-            scene,
-            camera,
-            width: view.width,
-            height: view.height,
-            visible_nodes,
-            interactive: self.interactive,
-            max_texture_size: self.max_texture_size,
-        });
-        gpu.drop_stale_layers(gl);
         gl.enable(Gl::BLEND);
         gl.blend_func(Gl::ONE, Gl::ONE_MINUS_SRC_ALPHA);
 
         let list = &mut self.list;
         let max_rows = self.max_texture_size;
+        let frame = view.frame(scene, self.interactive, max_rows);
+        if let Some(plan) = self.sandwich.plan(&frame) {
+            let is_following =
+                plan.middle.is_none() && matches!(self.sandwich.middle(), Some(Middle::Moving(_)));
+            if !is_following {
+                self.visible_nodes = frame.visible_nodes();
+            }
+            gpu.planner.expire(scene.version());
+            gpu.drop_stale_layers(gl);
+            match gpu.fill_sandwich(gl, &view, scene, list, &self.sandwich, plan, max_rows) {
+                Ok(mut stats) => {
+                    view.clear(gl, self.background);
+                    if let Some(grid) = &self.grid {
+                        stats.draw_calls += gpu.draw_grid(gl, &view, grid, self.background);
+                    }
+                    stats.draw_calls += gpu.draw_sandwich(gl, &view, list, &self.sandwich);
+                    gl.bind_vertex_array(None);
+                    stats.visible_nodes = self.visible_nodes as u32;
+                    return stats;
+                }
+                Err(_) => self.sandwich.give_up(),
+            }
+        }
+        gpu.drop_slices(gl);
+
+        let frame = view.frame(scene, self.interactive, max_rows);
+        self.visible_nodes = frame.visible_nodes();
+        let source = gpu.planner.plan(&frame);
+        gpu.drop_stale_layers(gl);
         let (mut draw_calls, mut gpu_upload_count) = (0, 0);
         let mut prepare = |gpu: &mut Gpu, list: &mut DrawList, camera: &Camera, slack| {
             if list.update(scene, camera, slack, max_rows) || restored {
@@ -175,8 +214,12 @@ impl WebGl2Renderer {
         };
         if let Source::Bake(kind, view) = source {
             prepare(gpu, list, &view.camera, Slack::NONE);
-            match gpu.bake(gl, kind, &view, list) {
-                Ok(calls) => draw_calls += calls,
+            let earlier = gpu.layers[kind as usize].take();
+            match gpu.bake(gl, earlier, &view, list) {
+                Ok((target, calls)) => {
+                    gpu.layers[kind as usize] = Some(target);
+                    draw_calls += calls;
+                }
                 Err(_) => {
                     gpu.planner.forget(kind);
                     layer = None;
@@ -198,7 +241,7 @@ impl WebGl2Renderer {
         gl.bind_vertex_array(None);
         RenderStats {
             draw_calls,
-            visible_nodes: visible_nodes as u32,
+            visible_nodes: self.visible_nodes as u32,
             sdf_instances: list.sdf.len() as u32,
             slug_instances: list.slug.len() as u32,
             curve_count: list.curve_count,
@@ -223,6 +266,23 @@ struct View<'a> {
 }
 
 impl View<'_> {
+    /// What planners need to know to draw `scene` on this view.
+    fn frame<'a>(
+        &'a self,
+        scene: &'a Scene,
+        interactive: bool,
+        max_texture_size: u32,
+    ) -> Frame<'a> {
+        Frame {
+            scene,
+            camera: self.camera,
+            width: self.width,
+            height: self.height,
+            interactive,
+            max_texture_size,
+        }
+    }
+
     /// Covers the bound framebuffer with a color, and lifts every clip.
     fn clear(&self, gl: &Gl, color: Color) {
         gl.viewport(0, 0, self.width, self.height);
@@ -297,6 +357,9 @@ struct Gpu {
     planner: LayerPlanner,
     /// Textures of the planner's layers, by [`LayerKind`].
     layers: [Option<LayerTarget>; 2],
+    /// Copies of what is below the active nodes, of those nodes, and of what is above them. Missing
+    /// where there is nothing to draw.
+    slices: [Option<LayerTarget>; 3],
 }
 
 struct GridProgram {
@@ -360,6 +423,7 @@ impl Gpu {
             },
             planner: LayerPlanner::default(),
             layers: [None, None],
+            slices: [None, None, None],
         })
     }
 
@@ -379,7 +443,7 @@ impl Gpu {
         self.curves.delete(gl);
         self.bands.delete(gl);
         self.gradients.delete(gl);
-        for layer in self.layers.iter().flatten() {
+        for layer in self.layers.iter().chain(&self.slices).flatten() {
             layer.delete(gl);
         }
     }
@@ -395,17 +459,122 @@ impl Gpu {
         }
     }
 
-    /// Draws the list into a layer. Returns the number of draw calls.
-    fn bake(
+    /// Frees the copies around active nodes.
+    fn drop_slices(&mut self, gl: &Gl) {
+        for slice in &mut self.slices {
+            if let Some(slice) = slice.take() {
+                slice.delete(gl);
+            }
+        }
+    }
+
+    /// Makes the copies a plan asks for. Nodes that are drawn live end up in the list. The result
+    /// only counts the work done here.
+    #[allow(clippy::too_many_arguments)]
+    fn fill_sandwich(
         &mut self,
         gl: &Gl,
-        kind: LayerKind,
-        layer: &LayerView,
+        screen: &View<'_>,
+        scene: &mut Scene,
+        list: &mut DrawList,
+        sandwich: &Sandwich,
+        plan: Plan,
+        max_rows: u32,
+    ) -> Result<RenderStats, RendererError> {
+        let (mut draw_calls, mut gpu_upload_count) = (0, 0);
+        let scale = screen.camera.pixel_scale();
+        let mut upload = |gpu: &mut Self,
+                          list: &mut DrawList,
+                          nodes: &[ResolvedNode],
+                          clips_within: Option<&HashSet<NodeId>>| {
+            list.fill(scene, nodes, scale, clips_within, max_rows);
+            gpu_upload_count += gpu.upload_instances(gl, list);
+            gpu_upload_count += gpu.sync_textures(gl, &mut list.cache, max_rows);
+        };
+
+        if let Some(surroundings) = &plan.surroundings {
+            let view = LayerView::new(screen.camera, [0.0; 2], [screen.width, screen.height]);
+            for (slice, nodes) in [BELOW, ABOVE].into_iter().zip(surroundings) {
+                upload(self, list, nodes, None);
+                draw_calls += self.bake_slice(gl, slice, &view, list)?;
+            }
+        }
+        match (sandwich.middle(), &plan.middle) {
+            (Some(Middle::Live(_)), Some(nodes)) => upload(self, list, nodes, None),
+            (Some(Middle::Moving(copy)), Some(nodes)) => {
+                upload(self, list, nodes, Some(sandwich.active()));
+                draw_calls += self.bake_slice(gl, MOVING, &copy.view, list)?;
+            }
+            // Nothing to draw, but the edits still count as consumed.
+            _ => list.cache.sync(scene),
+        }
+        Ok(RenderStats {
+            draw_calls,
+            visible_nodes: 0,
+            sdf_instances: list.sdf.len() as u32,
+            slug_instances: list.slug.len() as u32,
+            curve_count: list.curve_count,
+            gpu_upload_count,
+        })
+    }
+
+    /// Draws the list into one of the slices, which goes away if the list is empty. Returns the
+    /// number of draw calls.
+    fn bake_slice(
+        &mut self,
+        gl: &Gl,
+        slice: usize,
+        view: &LayerView,
         list: &DrawList,
     ) -> Result<u32, RendererError> {
+        let earlier = self.slices[slice].take();
+        if list.batches.is_empty() {
+            if let Some(earlier) = earlier {
+                earlier.delete(gl);
+            }
+            return Ok(0);
+        }
+        let (target, draw_calls) = self.bake(gl, earlier, view, list)?;
+        self.slices[slice] = Some(target);
+        Ok(draw_calls)
+    }
+
+    /// Puts a frame together from the copies and the list. Returns the number of draw calls.
+    fn draw_sandwich(&self, gl: &Gl, view: &View<'_>, list: &DrawList, sandwich: &Sandwich) -> u32 {
+        let [below, moving, above] = &self.slices;
+        let screen = [0.0, 0.0, view.width as f32, view.height as f32];
+        let mut draw_calls = self.blit(gl, view, below.as_ref(), screen);
+        match sandwich.middle() {
+            Some(Middle::Live(_)) => draw_calls += self.draw_batches(gl, view, list),
+            Some(Middle::Moving(copy)) => {
+                let is_shown = copy.clip.as_ref().is_none_or(|(scissor, masks)| {
+                    draw_calls += masks.len() as u32;
+                    self.apply_clip(gl, view, *scissor, masks)
+                });
+                if is_shown {
+                    let place = copy.place(view.camera);
+                    draw_calls += self.blit(gl, view, moving.as_ref(), place);
+                }
+            }
+            None => {}
+        }
+        gl.disable(Gl::SCISSOR_TEST);
+        gl.disable(Gl::STENCIL_TEST);
+        draw_calls + self.blit(gl, view, above.as_ref(), screen)
+    }
+
+    /// Draws the list into a texture, reusing an earlier one if it fits. Also returns the number of
+    /// draw calls.
+    fn bake(
+        &self,
+        gl: &Gl,
+        earlier: Option<LayerTarget>,
+        layer: &LayerView,
+        list: &DrawList,
+    ) -> Result<(LayerTarget, u32), RendererError> {
         let size = [layer.width, layer.height];
         let needs_stencil = !list.masks.is_empty();
-        let target = match self.layers[kind as usize].take() {
+        let target = match earlier {
             Some(target) if target.fits(size, needs_stencil) => target,
             outgrown => {
                 if let Some(target) = outgrown {
@@ -424,21 +593,20 @@ impl Gpu {
         view.clear(gl, Color::TRANSPARENT);
         let draw_calls = self.draw_batches(gl, &view, list);
         gl.bind_framebuffer(Gl::FRAMEBUFFER, None);
-        self.layers[kind as usize] = Some(target);
-        Ok(draw_calls)
+        Ok((target, draw_calls))
     }
 
     /// Copies a layer to the screen, and the overview wherever a detail layer ends. Returns the
     /// number of draw calls.
     fn draw_layer(&self, gl: &Gl, view: &View<'_>, kind: LayerKind) -> u32 {
-        let mut draw_calls = self.blit(gl, view, kind);
+        let mut draw_calls = self.blit_layer(gl, view, kind);
         if let (LayerKind::Detail, Some(detail)) = (kind, self.planner.view(kind)) {
             gl.enable(Gl::SCISSOR_TEST);
             for gap in around(detail.area()) {
                 let gap = scissor_box(gap, view.camera, view.width, view.height);
                 if let Some([x, y, width, height]) = gap {
                     gl.scissor(x, y, width, height);
-                    draw_calls += self.blit(gl, view, LayerKind::Overview);
+                    draw_calls += self.blit_layer(gl, view, LayerKind::Overview);
                 }
             }
         }
@@ -446,12 +614,25 @@ impl Gpu {
     }
 
     /// Returns the number of draw calls, which is zero for a missing layer.
-    fn blit(&self, gl: &Gl, view: &View<'_>, kind: LayerKind) -> u32 {
-        let (Some(layer), Some(target)) = (self.planner.view(kind), &self.layers[kind as usize])
-        else {
+    fn blit_layer(&self, gl: &Gl, view: &View<'_>, kind: LayerKind) -> u32 {
+        self.planner.view(kind).map_or(0, |layer| {
+            let target = self.layers[kind as usize].as_ref();
+            self.blit(gl, view, target, layer.place(view.camera))
+        })
+    }
+
+    /// Copies a texture to `[left, top, width, height]` in device pixels. Returns the number of
+    /// draw calls, which is zero for a missing texture.
+    fn blit(
+        &self,
+        gl: &Gl,
+        view: &View<'_>,
+        target: Option<&LayerTarget>,
+        [x, y, width, height]: [f32; 4],
+    ) -> u32 {
+        let Some(target) = target else {
             return 0;
         };
-        let [x, y, width, height] = layer.place(view.camera);
         view.apply(gl, &self.blit.program);
         gl.uniform4f(self.blit.place.as_ref(), x, y, width, height);
         gl.active_texture(Gl::TEXTURE0 + LAYER_UNIT);
@@ -547,7 +728,7 @@ impl Gpu {
             if batch.clip != current.0 {
                 let clip = &list.clips[batch.clip];
                 let masks = &list.masks[clip.masks.clone()];
-                let on_screen = self.apply_clip(gl, view, clip, masks);
+                let on_screen = self.apply_clip(gl, view, clip.scissor, masks);
                 if on_screen {
                     draw_calls += masks.len() as u32;
                 }
@@ -574,9 +755,9 @@ impl Gpu {
 
     /// Limits drawing to a clip: upright frames with the scissor, rotated ones by counting how
     /// many of them cover each pixel in the stencil buffer. Returns false when nothing is left.
-    fn apply_clip(&self, gl: &Gl, view: &View<'_>, clip: &Clip, masks: &[ClipMask]) -> bool {
+    fn apply_clip(&self, gl: &Gl, view: &View<'_>, scissor: Aabb, masks: &[ClipMask]) -> bool {
         let Some([x, y, width, height]) =
-            scissor_box(clip.scissor, view.camera, view.width, view.height)
+            scissor_box(scissor, view.camera, view.width, view.height)
         else {
             return false;
         };

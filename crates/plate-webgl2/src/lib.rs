@@ -10,6 +10,7 @@ mod gl;
 mod grid;
 mod instance;
 mod renderer;
+mod sandwich;
 mod shaders;
 
 pub use draw_list::{Batch, BatchKind, Clip, ClipMask, DrawList, Slack};

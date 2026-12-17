@@ -39,7 +39,7 @@ pub struct LayerView {
 impl LayerView {
     /// `left` and `top` are whole pixels from the corner of the frame's viewport, so that the
     /// layer's pixels line up with the screen's.
-    fn new(camera: &Camera, [left, top]: [f64; 2], [width, height]: [i32; 2]) -> Self {
+    pub fn new(camera: &Camera, [left, top]: [f64; 2], [width, height]: [i32; 2]) -> Self {
         let scale = f64::from(camera.pixel_scale());
         Self {
             camera: Camera {
@@ -123,10 +123,15 @@ pub struct Frame<'a> {
     pub camera: &'a Camera,
     pub width: i32,
     pub height: i32,
-    pub visible_nodes: usize,
     /// Allows stretched layers until the camera rests.
     pub interactive: bool,
     pub max_texture_size: u32,
+}
+
+impl Frame<'_> {
+    pub fn visible_nodes(&self) -> usize {
+        self.scene.count_visible(self.camera.visible_world_aabb())
+    }
 }
 
 /// Where a frame's pixels come from.
@@ -186,7 +191,7 @@ impl LayerPlanner {
 
         let source = if let Some(kind) = self.reusable(frame) {
             Source::Layer(kind)
-        } else if keeps_changing || frame.visible_nodes < DENSE_NODES {
+        } else if keeps_changing || frame.visible_nodes() < DENSE_NODES {
             Source::Live
         } else if let Some(view) = LayerView::overview(frame) {
             self.views = [Some(view), None];
@@ -198,6 +203,15 @@ impl LayerPlanner {
         };
         self.was_live = source == Source::Live;
         source
+    }
+
+    /// Drops layers that belong to another version of the scene. For frames that are drawn without
+    /// asking for a plan.
+    pub fn expire(&mut self, version: u64) {
+        if self.version != version {
+            self.views = [None; 2];
+            self.was_changing = false;
+        }
     }
 
     /// Drops a layer that could not be filled.
@@ -359,7 +373,6 @@ mod tests {
                 camera: &self.camera,
                 width: 1000,
                 height: 1000,
-                visible_nodes: self.scene.count_visible(self.camera.visible_world_aabb()),
                 interactive: self.interactive,
                 max_texture_size: 8192,
             })

@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::f32::consts::SQRT_2;
 use std::ops::Range;
 
@@ -74,6 +74,13 @@ pub struct Clip {
     pub masks: Range<usize>,
 }
 
+impl Clip {
+    const NONE: Self = Self {
+        scissor: Aabb::INFINITE,
+        masks: 0..0,
+    };
+}
+
 /// What the current list was built for.
 #[derive(Clone, Copy, Debug)]
 struct Built {
@@ -97,6 +104,7 @@ pub struct DrawList {
     /// Curves in all drawn paths.
     pub curve_count: u32,
     clip_of_frame: HashMap<NodeId, usize>,
+    /// Gone after [`DrawList::fill`], which holds no view of the scene.
     built: Option<Built>,
 }
 
@@ -127,59 +135,90 @@ impl DrawList {
             }
         }
 
-        if self.built.map(|built| built.version) != Some(next.version) {
-            self.cache.sync(scene);
-        }
-        let was_empty = self.cache.is_empty();
-        self.build(scene, &next);
-        if self.cache.is_over_budget(max_texture_size) {
-            // An atlas that started out empty has nothing to throw out.
-            if !was_empty {
-                self.cache.reset();
-                self.build(scene, &next);
-            }
-            self.cache.rebudget();
-        }
+        self.cache.sync(scene);
+        let max_scale = next.scale * next.zoom_in;
+        self.repack(max_texture_size, |list| {
+            list.build(
+                scene,
+                scene.resolved_in(next.area),
+                next.scale,
+                max_scale,
+                None,
+            );
+        });
         self.built = Some(next);
         true
     }
 
-    fn build(&mut self, scene: &Scene, next: &Built) {
+    /// Replaces the list with chosen nodes, whether they are on screen or not. They have to be in
+    /// draw order. Only frames in `clips_within` clip, if given.
+    pub fn fill(
+        &mut self,
+        scene: &mut Scene,
+        nodes: &[ResolvedNode],
+        scale: f32,
+        clips_within: Option<&HashSet<NodeId>>,
+        max_texture_size: u32,
+    ) {
+        self.cache.sync(scene);
+        self.repack(max_texture_size, |list| {
+            list.build(scene, nodes.iter(), scale, scale, clips_within);
+        });
+        self.built = None;
+    }
+
+    /// Runs `build`, and once more with empty atlases if they outgrew their budget.
+    fn repack(&mut self, max_texture_size: u32, build: impl Fn(&mut Self)) {
+        let was_empty = self.cache.is_empty();
+        build(self);
+        if self.cache.is_over_budget(max_texture_size) {
+            // An atlas that started out empty has nothing to throw out.
+            if !was_empty {
+                self.cache.reset();
+                build(self);
+            }
+            self.cache.rebudget();
+        }
+    }
+
+    /// `max_scale` is the largest scale curves have to be smooth for.
+    fn build<'a>(
+        &mut self,
+        scene: &Scene,
+        nodes: impl Iterator<Item = &'a ResolvedNode>,
+        scale: f32,
+        max_scale: f32,
+        clips_within: Option<&HashSet<NodeId>>,
+    ) {
         self.sdf.clear();
         self.slug.clear();
         self.batches.clear();
         self.masks.clear();
         self.clips.clear();
-        self.clips.push(Clip {
-            scissor: Aabb::INFINITE,
-            masks: 0..0,
-        });
+        self.clips.push(Clip::NONE);
         self.clip_of_frame.clear();
         self.curve_count = 0;
 
-        for id in scene.query_visible(next.area) {
-            let (Some(resolved), Some(node)) = (scene.resolved(id), scene.get(id)) else {
+        for resolved in nodes {
+            let Some(node) = scene.get(resolved.id) else {
                 continue;
             };
+            if let Some(frame) = resolved.clip {
+                self.add_clip(scene, frame, clips_within);
+            }
             if resolved.opacity <= 0.0 || resolved.world.inverse().is_none() {
                 continue;
             }
             let size = resolved.bounds.width().max(resolved.bounds.height());
-            let is_speck = size * next.scale < MIN_NODE_SIZE;
+            let is_speck = size * scale < MIN_NODE_SIZE;
             if is_speck && !matches!(node.shape, Shape::Frame { .. }) {
                 continue;
             }
-            self.push_node(scene, resolved, node, next.scale * next.zoom_in);
+            self.push_node(resolved, node, max_scale);
         }
     }
 
-    fn push_node(
-        &mut self,
-        scene: &Scene,
-        resolved: &ResolvedNode,
-        node: &SceneNode,
-        max_scale: f32,
-    ) {
+    fn push_node(&mut self, resolved: &ResolvedNode, node: &SceneNode, max_scale: f32) {
         let fill = node.fill.as_ref();
         let stroke = node
             .stroke
@@ -187,7 +226,7 @@ impl DrawList {
             .filter(|stroke| stroke.width.is_finite() && stroke.width > 0.0);
         let primitive = match &node.shape {
             Shape::Path(path) => {
-                self.push_path(scene, resolved, path, fill, stroke, max_scale);
+                self.push_path(resolved, path, fill, stroke, max_scale);
                 return;
             }
             Shape::Rect {
@@ -229,19 +268,18 @@ impl DrawList {
                         ..frame
                     };
                     let color = Paint::Solid(background.unwrap_or(Color::TRANSPARENT));
-                    self.push_sdf(scene, resolved, &backdrop, Some(&color), None);
+                    self.push_sdf(resolved, &backdrop, Some(&color), None);
                 }
                 frame
             }
         };
         if fill.is_some() || stroke.is_some() {
-            self.push_sdf(scene, resolved, &primitive, fill, stroke);
+            self.push_sdf(resolved, &primitive, fill, stroke);
         }
     }
 
     fn push_sdf(
         &mut self,
-        scene: &Scene,
         resolved: &ResolvedNode,
         primitive: &Primitive,
         fill: Option<&Paint>,
@@ -260,7 +298,7 @@ impl DrawList {
             StrokePosition::Inside => 0.0,
             StrokePosition::Outside => width,
         };
-        self.batch(scene, resolved, BatchKind::Sdf, bounds.expand(reach));
+        self.batch(resolved, BatchKind::Sdf, bounds.expand(reach));
         self.sdf.push(SdfInstance {
             matrix: matrix_of(world),
             translate: [world.tx, world.ty],
@@ -278,7 +316,6 @@ impl DrawList {
 
     fn push_path(
         &mut self,
-        scene: &Scene,
         resolved: &ResolvedNode,
         path: &PathData,
         fill: Option<&Paint>,
@@ -319,7 +356,7 @@ impl DrawList {
         let stroke_paint = stroke.map(|stroke| &stroke.paint);
         let (fill, fill_code) = self.paint(id, PaintSlot::Fill, fill, bounds);
         let (stroke, stroke_code) = self.paint(id, PaintSlot::Stroke, stroke_paint, bounds);
-        self.batch(scene, resolved, BatchKind::Slug, covered);
+        self.batch(resolved, BatchKind::Slug, covered);
         self.slug.push(SlugInstance {
             matrix: matrix_of(world),
             translate: [world.tx, world.ty],
@@ -347,16 +384,10 @@ impl DrawList {
     }
 
     /// Counts one more instance covering `local_bounds`, in the current batch if possible.
-    fn batch(
-        &mut self,
-        scene: &Scene,
-        resolved: &ResolvedNode,
-        kind: BatchKind,
-        local_bounds: Aabb,
-    ) {
+    fn batch(&mut self, resolved: &ResolvedNode, kind: BatchKind, local_bounds: Aabb) {
         let mut clip = 0;
-        if let Some(frame) = resolved.clip {
-            let index = self.clip(scene, frame);
+        let frame = resolved.clip;
+        if let Some(&index) = frame.and_then(|frame| self.clip_of_frame.get(&frame)) {
             let Clip { scissor, masks } = &self.clips[index];
             // Children well inside their frame look the same either way, so they join whichever
             // batch came before them.
@@ -380,37 +411,47 @@ impl DrawList {
         }
     }
 
-    /// Index of the clip for children of `frame`, combined with every clipping frame above it.
-    fn clip(&mut self, scene: &Scene, frame: NodeId) -> usize {
-        if let Some(index) = self.clip_of_frame.get(&frame) {
-            return *index;
+    /// Prepares the clip for children of `frame`, combined with every clipping frame above it.
+    fn add_clip(&mut self, scene: &Scene, frame: NodeId, within: Option<&HashSet<NodeId>>) {
+        if self.clip_of_frame.contains_key(&frame) {
+            return;
         }
         let first_mask = self.masks.len();
-        let mut scissor = Aabb::INFINITE;
-        let frames =
-            std::iter::successors(scene.resolved(frame), |frame| scene.resolved(frame.clip?));
-        for resolved in frames {
-            let Some(node) = scene.get(resolved.id) else {
-                continue;
-            };
-            let bounds = node.shape.bounds();
-            if is_axis_aligned(&resolved.world) {
-                scissor = scissor.intersection(resolved.world.transform_aabb(bounds));
-            } else {
-                self.masks.push(ClipMask {
-                    world: resolved.world,
-                    size: [bounds.width(), bounds.height()],
-                });
-            }
-        }
-        let index = self.clips.len();
+        let is_clipping = |frame: &NodeId| within.is_none_or(|within| within.contains(frame));
+        let scissor = collect_clips(scene, frame, is_clipping, &mut self.masks);
+        self.clip_of_frame.insert(frame, self.clips.len());
         self.clips.push(Clip {
             scissor,
             masks: first_mask..self.masks.len(),
         });
-        self.clip_of_frame.insert(frame, index);
-        index
     }
+}
+
+/// Walks up the clipping frames that `is_clipping`, starting at `frame`. Returns the area upright
+/// ones leave in world space, and adds the rotated ones to `masks`.
+pub fn collect_clips(
+    scene: &Scene,
+    frame: NodeId,
+    is_clipping: impl Fn(&NodeId) -> bool,
+    masks: &mut Vec<ClipMask>,
+) -> Aabb {
+    let mut scissor = Aabb::INFINITE;
+    let frames = std::iter::successors(scene.resolved(frame), |frame| scene.resolved(frame.clip?));
+    for resolved in frames.take_while(|frame| is_clipping(&frame.id)) {
+        let Some(node) = scene.get(resolved.id) else {
+            continue;
+        };
+        let bounds = node.shape.bounds();
+        if is_axis_aligned(&resolved.world) {
+            scissor = scissor.intersection(resolved.world.transform_aabb(bounds));
+        } else {
+            masks.push(ClipMask {
+                world: resolved.world,
+                size: [bounds.width(), bounds.height()],
+            });
+        }
+    }
+    scissor
 }
 
 /// Geometry shared by a frame's backdrop and its own paints.

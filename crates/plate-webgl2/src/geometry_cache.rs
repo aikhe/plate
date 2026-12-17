@@ -2,7 +2,7 @@ use std::collections::HashMap;
 
 use plate_geometry::{stroke_to_quads, GradientAtlas, SlugAtlas, SlugShapeHandle};
 use plate_math::{Aabb, QuadBezier};
-use plate_scene::{FillRule, GradientStop, NodeId, PathCmd, PathData, Scene, Stroke};
+use plate_scene::{Change, FillRule, GradientStop, NodeId, PathCmd, PathData, Scene, Stroke};
 
 /// Curves may be off by this many device pixels.
 const PIXEL_TOLERANCE: f32 = 0.15;
@@ -44,6 +44,8 @@ pub struct GeometryCache {
     pub gradients: GradientAtlas,
     entries: HashMap<NodeId, Entry>,
     epoch: u32,
+    /// Scene version and structure version of the last sync.
+    synced: [u64; 2],
     max_slug_rows: u32,
     max_gradient_rows: u32,
 }
@@ -55,6 +57,7 @@ impl Default for GeometryCache {
             gradients: GradientAtlas::default(),
             entries: HashMap::new(),
             epoch: 0,
+            synced: [0; 2],
             max_slug_rows: MIN_SLUG_ROWS,
             max_gradient_rows: MIN_GRADIENT_ROWS,
         }
@@ -74,16 +77,29 @@ impl GeometryCache {
 
     /// Forgets whatever changed in the scene, and consumes its dirty flags.
     pub fn sync(&mut self, scene: &mut Scene) {
-        for id in scene.style_dirty() {
-            if let Some(entry) = self.entries.get_mut(&id) {
-                entry.rows = [None; 2];
+        let [version, structure] = self.synced;
+        self.synced = [scene.version(), scene.structure_version()];
+        if self.synced[0] == version {
+            return;
+        }
+        for (id, change) in scene.changes() {
+            match change {
+                Change::Moved => {}
+                Change::Style => {
+                    if let Some(entry) = self.entries.get_mut(&id) {
+                        entry.rows = [None; 2];
+                    }
+                }
+                Change::Geometry => {
+                    self.entries.remove(&id);
+                }
             }
         }
-        for id in scene.geometry_dirty() {
-            self.entries.remove(&id);
-        }
-        self.entries.retain(|id, _| scene.get(*id).is_some());
         scene.clear_dirty();
+        // Checking every entry is slow, and only needed once nodes may be gone.
+        if self.synced[1] != structure {
+            self.entries.retain(|id, _| scene.get(*id).is_some());
+        }
         // A replaced scene leaves nothing worth keeping.
         if self.entries.is_empty() && !self.is_empty() {
             self.reset();

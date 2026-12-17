@@ -152,6 +152,14 @@ impl PlateWasmEngine {
         self.renderer.set_interactive(interactive);
     }
 
+    /// Names the nodes the user is dragging or editing. Dense scenes then only redraw those nodes and
+    /// their descendants, as long as nothing else changes. Pass none when done. Ignores IDs that do
+    /// not exist.
+    pub fn set_active_nodes(&mut self, ids: &[f64]) {
+        let ids: Vec<NodeId> = ids.iter().filter_map(|id| node_id(*id).ok()).collect();
+        self.renderer.set_active_nodes(&ids);
+    }
+
     /// Adds or replaces a frame. `geometry` is `[width, height, r, g, b, a]`.
     pub fn upsert_frame(
         &mut self,
