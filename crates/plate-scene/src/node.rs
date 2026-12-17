@@ -47,10 +47,18 @@ impl SceneNode {
         }
     }
 
+    /// Checks if everything in this node is drawn together before it fades, like SVG `<g opacity>`.
+    /// Other nodes pass their opacity on to each child instead.
+    pub fn is_isolated(&self) -> bool {
+        matches!(self.shape, Shape::Frame { .. } | Shape::Group)
+            && self.opacity > 0.0
+            && self.opacity < 1.0
+    }
+
     /// Local bounds including the stroke. May overestimate paths with miter joins or square caps.
     pub fn local_bounds(&self) -> Aabb {
         let bounds = self.shape.bounds();
-        let Some(stroke) = &self.stroke else {
+        let Some(stroke) = self.stroke.as_ref().filter(|_| self.shape.is_paintable()) else {
             return bounds;
         };
         let is_path = matches!(self.shape, Shape::Path(_));
@@ -71,7 +79,7 @@ impl SceneNode {
         bounds.expand((reach * miter.max(cap)).max(0.0))
     }
 
-    /// Checks if a local point touches painted pixels. Frames are solid even without a background.
+    /// Checks if a local point touches painted pixels. Frames and images are always solid.
     pub fn contains_local(&self, point: Vec2) -> bool {
         let stroke = self.stroke.as_ref();
         let distance = match &self.shape {
@@ -83,11 +91,16 @@ impl SceneNode {
                 width,
                 height,
                 radii,
-            } => sdf::rounded_rect(point, *width, *height, *radii),
-            Shape::Frame { width, height, .. } => {
-                sdf::rounded_rect(point, *width, *height, [0.0; 4])
             }
+            | Shape::Frame {
+                width,
+                height,
+                radii,
+                ..
+            } => sdf::rounded_rect(point, *width, *height, *radii),
             Shape::Ellipse { rx, ry } => sdf::ellipse(point, *rx, *ry),
+            Shape::Image { .. } => return self.shape.bounds().contains_point(point),
+            Shape::Group => return false,
         };
         let solid = self.fill.is_some() || matches!(self.shape, Shape::Frame { .. });
         solid && distance <= 0.0 || stroke.is_some_and(|stroke| stroke.covers(distance))

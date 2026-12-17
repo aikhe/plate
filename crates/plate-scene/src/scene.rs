@@ -5,7 +5,7 @@ use std::ops::Range;
 
 use plate_math::{Aabb, Affine2D, Vec2};
 
-use crate::{NodeId, SceneNode, Shape, SpatialIndex, Stroke};
+use crate::{sdf, NodeId, SceneNode, Shape, SpatialIndex, Stroke};
 
 /// Retained scene graph.
 ///
@@ -67,6 +67,11 @@ pub struct ResolvedNode {
     pub world: Affine2D,
     /// Own opacity multiplied by every ancestor's.
     pub opacity: f32,
+    /// Nearest ancestor that fades as a whole, see [`SceneNode::is_isolated`]. Follow its own
+    /// `group` for the next one.
+    pub group: Option<NodeId>,
+    /// Opacity within that group: `opacity` without the share of the group and those around it.
+    pub group_opacity: f32,
     /// World bounds including stroke, cut to clipping frames.
     pub bounds: Aabb,
     /// Nearest ancestor frame that clips this node. Follow its own `clip` for the next one.
@@ -80,6 +85,7 @@ struct Source {
     parent: Option<usize>,
     transform: Affine2D,
     opacity: f32,
+    is_isolated: bool,
     bounds: Aabb,
     /// Local area that a clipping frame leaves to its children.
     clip: Option<Aabb>,
@@ -92,6 +98,8 @@ struct Source {
 struct Inherited {
     world: Affine2D,
     opacity: f32,
+    group: Option<NodeId>,
+    group_opacity: f32,
     clip: Option<NodeId>,
     clip_bounds: Aabb,
 }
@@ -100,6 +108,8 @@ impl Inherited {
     const ROOT: Self = Self {
         world: Affine2D::identity(),
         opacity: 1.0,
+        group: None,
+        group_opacity: 1.0,
         clip: None,
         clip_bounds: Aabb::INFINITE,
     };
@@ -112,6 +122,7 @@ impl Source {
             parent,
             transform: node.transform,
             opacity: node.opacity,
+            is_isolated: node.is_isolated(),
             bounds: entry.local_bounds,
             clip: matches!(node.shape, Shape::Frame { clip: true, .. })
                 .then(|| node.shape.bounds()),
@@ -121,26 +132,38 @@ impl Source {
 
     fn resolve(&self, id: NodeId, parent: &Inherited) -> (ResolvedNode, Inherited) {
         let world = parent.world * self.transform;
-        let opacity = parent.opacity * self.opacity;
         let node = ResolvedNode {
             id,
             world,
-            opacity,
+            opacity: parent.opacity * self.opacity,
+            group: parent.group,
+            group_opacity: parent.group_opacity * self.opacity,
             bounds: world
                 .transform_aabb(self.bounds)
                 .intersection(parent.clip_bounds),
             clip: parent.clip,
         };
-        let mut passed = Inherited {
-            world,
-            opacity,
-            ..*parent
+        let clip_bounds = self.clip.map_or(parent.clip_bounds, |area| {
+            world.transform_aabb(area).intersection(parent.clip_bounds)
+        });
+        (node, self.pass_down(&node, clip_bounds))
+    }
+
+    /// What children get from a node resolved from this.
+    fn pass_down(&self, node: &ResolvedNode, clip_bounds: Aabb) -> Inherited {
+        let (group, group_opacity) = if self.is_isolated {
+            (Some(node.id), 1.0)
+        } else {
+            (node.group, node.group_opacity)
         };
-        if let Some(area) = self.clip {
-            passed.clip = Some(id);
-            passed.clip_bounds = world.transform_aabb(area).intersection(parent.clip_bounds);
+        Inherited {
+            world: node.world,
+            opacity: node.opacity,
+            group,
+            group_opacity,
+            clip: self.clip.map_or(node.clip, |_| Some(node.id)),
+            clip_bounds,
         }
-        (node, passed)
     }
 }
 
@@ -150,13 +173,8 @@ impl Layout {
         let Some(slot) = parent else {
             return Inherited::ROOT;
         };
-        let (node, source) = (&self.nodes[slot], &self.sources[slot]);
-        Inherited {
-            world: node.world,
-            opacity: node.opacity,
-            clip: source.clip.map_or(node.clip, |_| Some(node.id)),
-            clip_bounds: source.clip_bounds,
-        }
+        let source = &self.sources[slot];
+        source.pass_down(&self.nodes[slot], source.clip_bounds)
     }
 
     /// Slots of a node and all of its descendants.
@@ -424,6 +442,22 @@ impl Scene {
         self.layout().slots.get(&id).copied()
     }
 
+    /// Positions of a visible node and its descendants among all visible ones. Empty when the node is
+    /// hidden or missing.
+    pub fn draw_range(&self, id: NodeId) -> Range<usize> {
+        let layout = self.layout();
+        layout
+            .slots
+            .get(&id)
+            .map_or(0..0, |slot| layout.subtree(*slot))
+    }
+
+    /// Nearest to outermost ancestor that fades as a whole, starting at `group`.
+    pub fn groups_from(&self, group: Option<NodeId>) -> impl Iterator<Item = &ResolvedNode> {
+        let resolve = |id: Option<NodeId>| id.and_then(|id| self.resolved(id));
+        std::iter::successors(resolve(group), move |group| resolve(group.group))
+    }
+
     /// A visible node and its descendants in draw order, resolved as if nothing above them clipped.
     pub fn resolve_unclipped(&self, id: NodeId) -> Vec<ResolvedNode> {
         let layout = self.layout();
@@ -465,16 +499,20 @@ impl Scene {
     }
 
     /// Topmost visible node with painted pixels at a world point. Nodes without fill or stroke are
-    /// skipped, except frames, which always count as solid.
+    /// skipped, except frames and images, which always count as solid. Groups are never hit, and
+    /// images only while their opacity is above zero.
     pub fn hit_test(&self, world_point: Vec2) -> Option<NodeId> {
         self.resolved_in(Aabb::from_points([world_point]))
             .rev()
-            .find(|node| {
-                node.world.inverse().is_some_and(|inverse| {
-                    self.entries[&node.id]
-                        .node
-                        .contains_local(inverse.transform_point(world_point))
-                }) && self.inside_clips(node, world_point)
+            .find(|resolved| {
+                let node = &self.entries[&resolved.id].node;
+                let is_faded_image =
+                    matches!(node.shape, Shape::Image { .. }) && resolved.opacity <= 0.0;
+                !is_faded_image
+                    && resolved.world.inverse().is_some_and(|inverse| {
+                        node.contains_local(inverse.transform_point(world_point))
+                    })
+                    && self.inside_clips(resolved, world_point)
             })
             .map(|node| node.id)
     }
@@ -508,9 +546,19 @@ impl Scene {
     fn inside_clips(&self, node: &ResolvedNode, world_point: Vec2) -> bool {
         std::iter::successors(node.clip, |id| self.resolved(*id)?.clip).all(|id| {
             let inverse = self.resolved(id).and_then(|frame| frame.world.inverse());
-            let bounds = self.entries[&id].node.shape.bounds();
-            inverse
-                .is_some_and(|inverse| bounds.contains_point(inverse.transform_point(world_point)))
+            let Shape::Frame {
+                width,
+                height,
+                radii,
+                ..
+            } = self.entries[&id].node.shape
+            else {
+                return true;
+            };
+            inverse.is_some_and(|inverse| {
+                let point = inverse.transform_point(world_point);
+                sdf::rounded_rect(point, width, height, radii) <= 0.0
+            })
         })
     }
 
@@ -656,6 +704,7 @@ mod tests {
         SceneNode::new(Shape::Frame {
             width,
             height,
+            radii: [0.0; 4],
             background: None,
             clip,
             show_checkerboard: false,
@@ -981,6 +1030,125 @@ mod tests {
         for node in scene.resolve_unclipped(left) {
             assert_eq!(scene.resolved(node.id), Some(&node));
         }
+    }
+
+    fn image(width: f32, height: f32) -> SceneNode {
+        SceneNode::new(Shape::Image {
+            image_id: 7,
+            width,
+            height,
+            uv: Shape::FULL_UV,
+            pixelated: false,
+        })
+    }
+
+    #[test]
+    fn images_are_solid_while_they_show() {
+        let mut scene = Scene::new();
+        let id = scene.insert(SceneNode {
+            transform: Affine2D::translate(10.0, 10.0),
+            // Does not apply to images, so it must not widen the bounds.
+            stroke: Some(Stroke::new(Color::BLACK, 50.0)),
+            ..image(40.0, 20.0)
+        });
+        let area = Aabb::from_xywh(10.0, 10.0, 40.0, 20.0);
+        assert_eq!(scene.bounds(), area);
+        assert_eq!(scene.hit_test(v(49.0, 29.0)), Some(id));
+        assert_eq!(scene.hit_test(v(51.0, 29.0)), None);
+
+        scene.set_transform(id, Affine2D::translate(100.0, 0.0));
+        assert_eq!(scene.hit_test(v(110.0, 10.0)), Some(id));
+        scene.update(id, |node| node.opacity = 0.0);
+        assert_eq!(scene.hit_test(v(110.0, 10.0)), None);
+        scene.update(id, |node| (node.opacity, node.visible) = (1.0, false));
+        assert_eq!(scene.hit_test(v(110.0, 10.0)), None);
+    }
+
+    #[test]
+    fn groups_move_their_children_without_being_hit() {
+        let mut scene = Scene::new();
+        let outer = scene.insert(SceneNode::new(Shape::Group));
+        let inner = scene.insert(SceneNode {
+            parent: Some(outer),
+            transform: Affine2D::translate(100.0, 0.0),
+            fill: Some(Color::BLACK.into()),
+            stroke: Some(Stroke::new(Color::BLACK, 50.0)),
+            ..SceneNode::new(Shape::Group)
+        });
+        assert!(scene.bounds().is_empty());
+        let children = [0.0, 50.0].map(|x| {
+            scene.insert(SceneNode {
+                parent: Some(inner),
+                ..rect_at(x, 0.0, 10.0, 10.0)
+            })
+        });
+        assert_eq!(scene.query_visible(Aabb::INFINITE), children);
+        assert_eq!(scene.bounds(), Aabb::from_xywh(100.0, 0.0, 60.0, 10.0));
+        assert_eq!(scene.hit_test(v(105.0, 5.0)), Some(children[0]));
+        assert_eq!(scene.hit_test(v(130.0, 5.0)), None);
+        assert_eq!(scene.draw_range(inner), 1..4);
+
+        scene.set_transform(outer, Affine2D::translate(0.0, 70.0));
+        assert_eq!(scene.hit_test(v(155.0, 75.0)), Some(children[1]));
+        assert_matches_rebuild(&scene);
+        scene.remove(outer);
+        assert!(scene.is_empty());
+    }
+
+    #[test]
+    fn faded_containers_keep_their_opacity_to_themselves() {
+        let mut scene = Scene::new();
+        let faded = |node| SceneNode {
+            opacity: 0.5,
+            ..node
+        };
+        let within = |parent, node| SceneNode {
+            parent: Some(parent),
+            ..node
+        };
+        let outer = scene.insert(faded(SceneNode::new(Shape::Group)));
+        // Not a container, so its opacity goes to its children.
+        let plain = scene.insert(within(outer, faded(rect_at(0.0, 0.0, 10.0, 10.0))));
+        let inner = scene.insert(within(plain, faded(frame(10.0, 10.0, false))));
+        let leaf = scene.insert(within(inner, faded(rect_at(0.0, 0.0, 10.0, 10.0))));
+        let state = |scene: &Scene, id| {
+            let node = scene.resolved(id).unwrap();
+            (node.group, node.group_opacity, node.opacity)
+        };
+        assert_eq!(state(&scene, outer), (None, 0.5, 0.5));
+        assert_eq!(state(&scene, plain), (Some(outer), 0.5, 0.25));
+        assert_eq!(state(&scene, inner), (Some(outer), 0.25, 0.125));
+        assert_eq!(state(&scene, leaf), (Some(inner), 0.5, 0.0625));
+        let groups = scene.groups_from(Some(inner)).map(|group| group.id);
+        assert_eq!(groups.collect::<Vec<_>>(), [inner, outer]);
+
+        // Moving and fading in place keeps track of it.
+        scene.set_transform(inner, Affine2D::translate(5.0, 0.0));
+        assert_matches_rebuild(&scene);
+        scene.update(outer, |node| node.opacity = 1.0);
+        assert_matches_rebuild(&scene);
+        assert_eq!(state(&scene, inner), (None, 0.25, 0.25));
+    }
+
+    #[test]
+    fn rounded_frames_clip_and_hit_along_their_corners() {
+        let mut scene = Scene::new();
+        let parent = scene.insert(SceneNode::new(Shape::Frame {
+            width: 100.0,
+            height: 100.0,
+            radii: [40.0, 0.0, 0.0, 0.0],
+            background: None,
+            clip: true,
+            show_checkerboard: false,
+        }));
+        let child = scene.insert(SceneNode {
+            parent: Some(parent),
+            ..rect_at(0.0, 0.0, 50.0, 100.0)
+        });
+        assert_eq!(scene.hit_test(v(3.0, 3.0)), None);
+        assert_eq!(scene.hit_test(v(20.0, 20.0)), Some(child));
+        assert_eq!(scene.hit_test(v(3.0, 97.0)), Some(child));
+        assert_eq!(scene.hit_test(v(97.0, 3.0)), Some(parent));
     }
 
     #[test]
