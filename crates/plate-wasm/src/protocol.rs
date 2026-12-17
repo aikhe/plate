@@ -14,13 +14,15 @@
 //!
 //! | Code | Command         | Record bytes          | Floats                                     |
 //! |------|-----------------|-----------------------|--------------------------------------------|
-//! | 1    | `UpsertFrame`   | 28                    | common, `width, height, r, g, b, a`, paints |
+//! | 1    | `UpsertFrame`   | 28                    | common, `width, height, r, g, b, a, tl, tr, br, bl`, paints |
 //! | 2    | `UpsertRect`    | 28                    | common, `width, height, tl, tr, br, bl`, paints |
 //! | 3    | `UpsertEllipse` | 28                    | common, `rx, ry`, paints                   |
 //! | 4    | `UpsertPath`    | 32 + padded commands  | common, coordinates, paints                |
 //! | 5    | `SetTransform`  | 12                    | `a, b, c, d, tx, ty`                       |
 //! | 6    | `Remove`        | 12                    | none                                       |
 //! | 7    | `Clear`         | 4                     | none                                       |
+//! | 8    | `UpsertImage`   | 32                    | common, `width, height, u0, v0, u1, v1`     |
+//! | 9    | `UpsertGroup`   | 28                    | common                                     |
 //!
 //! # Upsert records
 //!
@@ -36,9 +38,13 @@
 //! 16      u32   id            high bits
 //! 20      u32   parent        low 32 bits, 0 for no parent
 //! 24      u32   parent        high bits
+//! 28      u32   image_id      images only
 //! 28      u32   command_count paths only
 //! 32      u8[]  commands      paths only, zero-padded to a multiple of 4
 //! ```
+//!
+//! Images and groups have no paints, so their `fill_len` and `stroke_len` are 0. Image IDs are a
+//! namespace of their own, and any `u32` will do.
 //!
 //! IDs are positive and at most `Number.MAX_SAFE_INTEGER`. An upsert replaces the whole node, so
 //! always send every field. Colors are straight (not premultiplied) RGBA from 0 to 1.
@@ -52,11 +58,13 @@
 //! | 4   | frame      | shows a transparency checkerboard                     |
 //! | 8   | frame      | has a background. Without it, `r, g, b, a` is ignored |
 //! | 16  | path       | fills with the even-odd rule instead of nonzero       |
+//! | 32  | image      | keeps pixels crisp instead of smoothing them          |
 //!
 //! Floats, in this order:
 //!
 //! 1. Common: `a, b, c, d, tx, ty, opacity`. The transform is in SVG `matrix()` order.
-//! 2. Shape: see the opcode table. Rects and frames start at `(0, 0)`. Ellipses are centered there.
+//! 2. Shape: see the opcode table. Rects, frames, and images start at `(0, 0)`. Ellipses
+//!    are centered there.
 //! 3. Fill: `fill_len` floats, a paint.
 //! 4. Stroke: `stroke_len` floats, a stroke.
 //!
@@ -111,12 +119,15 @@ pub const OP_UPSERT_PATH: u8 = 4;
 pub const OP_SET_TRANSFORM: u8 = 5;
 pub const OP_REMOVE: u8 = 6;
 pub const OP_CLEAR: u8 = 7;
+pub const OP_UPSERT_IMAGE: u8 = 8;
+pub const OP_UPSERT_GROUP: u8 = 9;
 
 pub const FLAG_VISIBLE: u8 = 1;
 pub const FLAG_CLIP: u8 = 2;
 pub const FLAG_CHECKERBOARD: u8 = 4;
 pub const FLAG_BACKGROUND: u8 = 8;
 pub const FLAG_EVEN_ODD: u8 = 16;
+pub const FLAG_PIXELATED: u8 = 32;
 
 /// Largest integer a JS number holds exactly.
 const MAX_SAFE_INTEGER: u64 = (1 << 53) - 1;
@@ -247,13 +258,14 @@ pub fn decode_transform(floats: &[f32]) -> Result<Affine2D, InputError> {
 }
 
 pub fn decode_frame(geometry: &[f32], flags: u8) -> Result<Shape, InputError> {
-    let [width, height, r, g, b, a] = *geometry else {
+    let [width, height, r, g, b, a, radii @ ..] = geometry else {
         return Err(InputError::Geometry);
     };
     Ok(Shape::Frame {
-        width,
-        height,
-        background: (flags & FLAG_BACKGROUND != 0).then(|| Color::new(r, g, b, a)),
+        width: *width,
+        height: *height,
+        radii: radii.try_into().map_err(|_| InputError::Geometry)?,
+        background: (flags & FLAG_BACKGROUND != 0).then(|| Color::new(*r, *g, *b, *a)),
         clip: flags & FLAG_CLIP != 0,
         show_checkerboard: flags & FLAG_CHECKERBOARD != 0,
     })
@@ -275,6 +287,19 @@ pub fn decode_ellipse(geometry: &[f32]) -> Result<Shape, InputError> {
         return Err(InputError::Geometry);
     };
     Ok(Shape::Ellipse { rx, ry })
+}
+
+pub fn decode_image(image_id: u32, geometry: &[f32], flags: u8) -> Result<Shape, InputError> {
+    let [width, height, uv @ ..] = geometry else {
+        return Err(InputError::Geometry);
+    };
+    Ok(Shape::Image {
+        image_id,
+        width: *width,
+        height: *height,
+        uv: uv.try_into().map_err(|_| InputError::Geometry)?,
+        pixelated: flags & FLAG_PIXELATED != 0,
+    })
 }
 
 pub fn decode_path(commands: &[u8], coordinates: &[f32], flags: u8) -> Result<Shape, InputError> {
@@ -412,7 +437,8 @@ impl<'a> Reader<'a> {
     fn command(&mut self) -> Result<Command, InputError> {
         let [opcode, flags, fill_len @ ..] = self.bytes::<4>()?;
         Ok(match opcode {
-            OP_UPSERT_FRAME | OP_UPSERT_RECT | OP_UPSERT_ELLIPSE | OP_UPSERT_PATH => {
+            OP_UPSERT_FRAME | OP_UPSERT_RECT | OP_UPSERT_ELLIPSE | OP_UPSERT_PATH
+            | OP_UPSERT_IMAGE | OP_UPSERT_GROUP => {
                 self.upsert(opcode, flags, u16::from_le_bytes(fill_len).into())?
             }
             OP_SET_TRANSFORM => Command::SetTransform(
@@ -435,9 +461,14 @@ impl<'a> Reader<'a> {
         let transform = self.take_floats(6)?;
         let opacity = self.take_floats(1)?[0];
         let shape = match opcode {
-            OP_UPSERT_FRAME => decode_frame(self.take_floats(6)?, flags)?,
+            OP_UPSERT_FRAME => decode_frame(self.take_floats(10)?, flags)?,
             OP_UPSERT_RECT => decode_rect(self.take_floats(6)?)?,
             OP_UPSERT_ELLIPSE => decode_ellipse(self.take_floats(2)?)?,
+            OP_UPSERT_IMAGE => {
+                let image_id = u32::from_le_bytes(self.bytes()?);
+                decode_image(image_id, self.take_floats(6)?, flags)?
+            }
+            OP_UPSERT_GROUP => Shape::Group,
             _ => {
                 let count = u32::from_le_bytes(self.bytes()?) as usize;
                 let padded = count.checked_next_multiple_of(4);
@@ -532,6 +563,7 @@ mod tests {
         let flags = FLAG_VISIBLE | FLAG_CLIP | FLAG_BACKGROUND;
         encoder.header(OP_UPSERT_FRAME, flags, [0, 0], 0, [1 << 40, 0]);
         encoder.floats.extend([100.0, 50.0, 1.0, 1.0, 1.0, 1.0]);
+        encoder.floats.extend([4.0, 3.0, 2.0, 1.0]);
 
         encoder.header(OP_UPSERT_RECT, FLAG_VISIBLE, [5, 10], -3, [2, 1 << 40]);
         encoder.floats.extend([10.0, 20.0, 1.0, 2.0, 3.0, 4.0]);
@@ -551,6 +583,12 @@ mod tests {
         encoder.short(OP_SET_TRANSFORM, Some(2));
         encoder.floats.extend([1.0, 0.0, 0.0, 1.0, 7.0, 8.0]);
         encoder.short(OP_REMOVE, Some(3));
+
+        let flags = FLAG_VISIBLE | FLAG_PIXELATED;
+        encoder.header(OP_UPSERT_IMAGE, flags, [0, 0], 1, [5, 6]);
+        encoder.ops.extend(0x0102_0304_u32.to_le_bytes());
+        encoder.floats.extend([64.0, 32.0, 0.25, 0.0, 1.0, 0.5]);
+        encoder.header(OP_UPSERT_GROUP, FLAG_VISIBLE, [0, 0], 2, [6, 0]);
         assert_eq!(encoder.ops.len() % 4, 0);
 
         let red = Paint::Solid(Color::new(1.0, 0.0, 0.0, 1.0));
@@ -572,6 +610,7 @@ mod tests {
         let frame = Shape::Frame {
             width: 100.0,
             height: 50.0,
+            radii: [4.0, 3.0, 2.0, 1.0],
             background: Some(Color::WHITE),
             clip: true,
             show_checkerboard: false,
@@ -580,6 +619,13 @@ mod tests {
             width: 10.0,
             height: 20.0,
             radii: [1.0, 2.0, 3.0, 4.0],
+        };
+        let image = Shape::Image {
+            image_id: 0x0102_0304,
+            width: 64.0,
+            height: 32.0,
+            uv: [0.25, 0.0, 1.0, 0.5],
+            pixelated: true,
         };
         let expected = [
             Command::Clear,
@@ -617,6 +663,21 @@ mod tests {
             ),
             Command::SetTransform(NodeId(2), Affine2D::translate(7.0, 8.0)),
             Command::Remove(NodeId(3)),
+            Command::Upsert(
+                NodeId(5),
+                SceneNode {
+                    parent: Some(NodeId(6)),
+                    z_order: 1,
+                    ..node(image)
+                },
+            ),
+            Command::Upsert(
+                NodeId(6),
+                SceneNode {
+                    z_order: 2,
+                    ..node(Shape::Group)
+                },
+            ),
         ];
         assert_eq!(encoder.decode().unwrap(), expected);
     }
@@ -673,6 +734,8 @@ mod tests {
             Err(InputError::PathCoordinates)
         );
         assert_eq!(decode_rect(&[1.0, 2.0]), Err(InputError::Geometry));
+        assert_eq!(decode_frame(&[1.0; 6], 0), Err(InputError::Geometry));
+        assert_eq!(decode_image(1, &[1.0; 2], 0), Err(InputError::Geometry));
         for paint in [
             &[0.0, 1.0][..],
             &[3.0, 1.0, 1.0, 1.0, 1.0],

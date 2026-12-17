@@ -13,5 +13,6 @@ crate-type = ["cdylib", "rlib"]
 plate-math.workspace = true
 plate-scene.workspace = true
 plate-webgl2.workspace = true
+js-sys.workspace = true
 wasm-bindgen.workspace = true
 web-sys = { workspace = true, features = ["Element", "HtmlCanvasElement"] }

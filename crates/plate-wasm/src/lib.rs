@@ -2,9 +2,10 @@
 
 pub mod protocol;
 
+use js_sys::Object;
 use plate_math::{Aabb, Color, Vec2};
 use plate_scene::{Camera, NodeId, Scene, Shape};
-use plate_webgl2::{Grid, GridStyle, WebGl2Renderer};
+use plate_webgl2::{Grid, GridStyle, RendererError, WebGl2Renderer};
 use protocol::{Command, InputError, NodeInput};
 use wasm_bindgen::prelude::*;
 use web_sys::HtmlCanvasElement;
@@ -28,7 +29,8 @@ impl PlateWasmEngine {
     /// attributes when it is not laid out yet. Throws when WebGL2 is not available.
     ///
     /// To recover from a lost GPU context, call `preventDefault()` on the canvas's
-    /// `webglcontextlost` event, and `render` on `webglcontextrestored`.
+    /// `webglcontextlost` event and `render` once, then upload every image again and `render` on
+    /// `webglcontextrestored`.
     #[wasm_bindgen(constructor)]
     pub fn new(canvas: HtmlCanvasElement, dpr: f32) -> Result<PlateWasmEngine, JsValue> {
         let layout = [canvas.client_width(), canvas.client_height()].map(|size| size as f32);
@@ -37,8 +39,7 @@ impl PlateWasmEngine {
         } else {
             layout
         };
-        let renderer =
-            WebGl2Renderer::new(canvas).map_err(|error| JsError::new(&error.to_string()))?;
+        let renderer = WebGl2Renderer::new(canvas).map_err(renderer_error)?;
         let mut engine = Self {
             scene: Scene::new(),
             camera: Camera::new(width, height, 1.0),
@@ -160,7 +161,39 @@ impl PlateWasmEngine {
         self.renderer.set_active_nodes(&ids);
     }
 
-    /// Adds or replaces a frame. `geometry` is `[width, height, r, g, b, a]`.
+    /// Adds or replaces an image from straight RGBA bytes, rows from top to bottom.
+    pub fn upload_image_rgba(
+        &mut self,
+        image_id: u32,
+        width: u32,
+        height: u32,
+        rgba: &[u8],
+    ) -> Result<(), JsValue> {
+        self.renderer
+            .upload_image_rgba(image_id, width, height, rgba)
+            .map_err(renderer_error)
+    }
+
+    /// Adds or replaces an image from anything `texImage2D` takes, without copying it into WASM
+    /// memory. `width` and `height` are its natural size.
+    pub fn upload_image_source(
+        &mut self,
+        image_id: u32,
+        width: u32,
+        height: u32,
+        source: &Object,
+    ) -> Result<(), JsValue> {
+        self.renderer
+            .upload_image_source(image_id, width, height, source)
+            .map_err(renderer_error)
+    }
+
+    /// Frees an image. Nodes showing it stay, but draw nothing until it is uploaded again.
+    pub fn remove_image(&mut self, image_id: u32) {
+        self.renderer.remove_image(image_id);
+    }
+
+    /// Adds or replaces a frame. `geometry` is `[width, height, r, g, b, a, tl, tr, br, bl]`.
     pub fn upsert_frame(
         &mut self,
         id: f64,
@@ -236,6 +269,54 @@ impl PlateWasmEngine {
             stroke,
         };
         self.upsert(&node, protocol::decode_ellipse(geometry))
+    }
+
+    /// Adds or replaces an image node. `geometry` is `[width, height, u0, v0, u1, v1]`.
+    pub fn upsert_image(
+        &mut self,
+        id: f64,
+        parent: f64,
+        z_order: i32,
+        flags: u8,
+        opacity: f32,
+        transform: &[f32],
+        image_id: u32,
+        geometry: &[f32],
+    ) -> Result<(), JsValue> {
+        let node = NodeFields {
+            id,
+            parent,
+            z_order,
+            flags,
+            opacity,
+            transform,
+            fill: &[],
+            stroke: &[],
+        };
+        self.upsert(&node, protocol::decode_image(image_id, geometry, flags))
+    }
+
+    /// Adds or replaces a group.
+    pub fn upsert_group(
+        &mut self,
+        id: f64,
+        parent: f64,
+        z_order: i32,
+        flags: u8,
+        opacity: f32,
+        transform: &[f32],
+    ) -> Result<(), JsValue> {
+        let node = NodeFields {
+            id,
+            parent,
+            z_order,
+            flags,
+            opacity,
+            transform,
+            fill: &[],
+            stroke: &[],
+        };
+        self.upsert(&node, Ok(Shape::Group))
     }
 
     /// Adds or replaces a path from its commands and their coordinates.
@@ -376,6 +457,10 @@ fn node_id(id: f64) -> Result<NodeId, InputError> {
     }
     // The cast saturates, so negative and huge numbers stay out of range.
     protocol::decode_id(id as u64)
+}
+
+fn renderer_error(error: RendererError) -> JsValue {
+    JsError::new(&error.to_string()).into()
 }
 
 fn to_js(error: InputError) -> JsValue {

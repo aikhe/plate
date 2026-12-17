@@ -16,7 +16,7 @@ pub const GRID: ShaderSource = ShaderSource {
     fragment: glsl!("grid.frag"),
 };
 
-/// Writes a frame's area to the stencil buffer.
+/// Writes the area of a rotated or rounded frame to the stencil buffer.
 pub const MASK: ShaderSource = ShaderSource {
     vertex: glsl!("view.glsl", "mask.vert"),
     fragment: glsl!("mask.frag"),
@@ -34,7 +34,13 @@ pub const SLUG: ShaderSource = ShaderSource {
     fragment: glsl!("paint.glsl", "slug.frag"),
 };
 
-/// Copies a layer to the screen.
+/// Images.
+pub const IMAGE: ShaderSource = ShaderSource {
+    vertex: glsl!("view.glsl", "image.vert"),
+    fragment: glsl!("image.frag"),
+};
+
+/// Copies a layer to the screen, or a faded group to what is below it.
 pub const BLIT: ShaderSource = ShaderSource {
     vertex: glsl!("blit.vert"),
     fragment: glsl!("blit.frag"),
@@ -44,8 +50,8 @@ pub const BLIT: ShaderSource = ShaderSource {
 mod tests {
     use super::*;
     use crate::instance::{
-        Attribute, Instance, SdfInstance, SlugInstance, FLAG_CHECKERBOARD, FLAG_ELLIPSE,
-        INFO_EVEN_ODD, INFO_PRESENT,
+        Attribute, ImageInstance, Instance, SdfInstance, SlugInstance, FLAG_CHECKERBOARD,
+        FLAG_ELLIPSE, INFO_EVEN_ODD, INFO_PRESENT,
     };
     use plate_geometry::{ATLAS_WIDTH, GRADIENT_COLS, GRADIENT_WIDTH};
     use plate_math::{ROOT_FIRST, ROOT_SECOND};
@@ -76,7 +82,7 @@ mod tests {
 
     #[test]
     fn sources_are_complete() {
-        for program in [GRID, MASK, SDF, SLUG, BLIT] {
+        for program in [GRID, MASK, SDF, SLUG, IMAGE, BLIT] {
             for source in [program.vertex, program.fragment] {
                 assert!(source.starts_with("#version 300 es\n"));
                 assert_eq!(source.matches("#version").count(), 1);
@@ -89,13 +95,16 @@ mod tests {
     fn attributes_match_the_instance_layouts() {
         assert_attributes::<SdfInstance>(SDF.vertex);
         assert_attributes::<SlugInstance>(SLUG.vertex);
+        assert_attributes::<ImageInstance>(IMAGE.vertex);
     }
 
     #[test]
     fn varyings_match_between_stages() {
-        assert_eq!(declarations(BLIT.vertex, "out "), ["vec2 v_uv;"]);
-        assert_eq!(declarations(BLIT.fragment, "in "), ["vec2 v_uv;"]);
-        for program in [SDF, SLUG] {
+        for (program, varying) in [(BLIT, "vec2 v_uv;"), (MASK, "vec2 v_local;")] {
+            assert_eq!(declarations(program.vertex, "out "), [varying]);
+            assert_eq!(declarations(program.fragment, "in "), [varying]);
+        }
+        for program in [SDF, SLUG, IMAGE] {
             for (output, input) in [("out ", "in "), ("flat out ", "flat in ")] {
                 let written = declarations(program.vertex, output);
                 assert!(!written.is_empty());

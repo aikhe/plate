@@ -8,14 +8,16 @@ mod draw_list;
 mod geometry_cache;
 mod gl;
 mod grid;
+mod images;
 mod instance;
 mod renderer;
 mod sandwich;
+mod scratch;
 mod shaders;
 
-pub use draw_list::{Batch, BatchKind, Clip, ClipMask, DrawList, Slack};
+pub use draw_list::{Batch, BatchKind, Clip, ClipMask, DrawCommand, DrawList, Group, Slack};
 pub use geometry_cache::GeometryCache;
 pub use gl::RendererError;
 pub use grid::{Grid, GridStyle};
-pub use instance::{PaintData, SdfInstance, SlugInstance};
+pub use instance::{ImageInstance, PaintData, SdfInstance, SlugInstance};
 pub use renderer::{RenderStats, WebGl2Renderer};

@@ -6,22 +6,29 @@ use plate_math::{Aabb, Color, Vec2};
 use plate_scene::{Camera, NodeId, ResolvedNode, Scene};
 use wasm_bindgen::{JsCast, JsValue};
 use web_sys::{
-    HtmlCanvasElement, WebGl2RenderingContext as Gl, WebGlUniformLocation, WebGlVertexArrayObject,
+    HtmlCanvasElement, WebGl2RenderingContext as Gl, WebGlFramebuffer, WebGlUniformLocation,
+    WebGlVertexArrayObject,
 };
 
 use crate::cache_fbo::{Frame, LayerKind, LayerPlanner, LayerTarget, LayerView, Source};
-use crate::draw_list::{BatchKind, ClipMask, DrawList, Slack};
+use crate::draw_list::{BatchKind, ClipMask, DrawCommand, DrawList, Slack};
 use crate::geometry_cache::GeometryCache;
 use crate::gl::{create_layout, DataTexture, InstanceBuffer, Program, RendererError};
 use crate::grid::{Grid, GridLevel, GridStyle};
-use crate::instance::{matrix_of, SdfInstance, SlugInstance};
+use crate::images::{check_image, ImagePixels, ImageStore};
+use crate::instance::{matrix_of, ImageInstance, SdfInstance, SlugInstance};
 use crate::sandwich::{Middle, Plan, Sandwich};
+use crate::scratch::ScratchPool;
 use crate::shaders;
 
 const CURVES_UNIT: u32 = 0;
 const BANDS_UNIT: u32 = 1;
 const GRADIENTS_UNIT: u32 = 2;
 const LAYER_UNIT: u32 = 3;
+const IMAGE_UNIT: u32 = 4;
+
+/// Device pixels around a faded group, for antialiased edges.
+const GROUP_FRINGE: f32 = 2.0;
 
 // Indices into `Gpu::slices`.
 const BELOW: usize = 0;
@@ -31,7 +38,7 @@ const ABOVE: usize = 2;
 /// What one frame took to draw.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct RenderStats {
-    /// Includes the grid, stencil masks, and everything copied.
+    /// Includes the grid, stencil masks, faded groups, and everything copied.
     pub draw_calls: u32,
     /// Nodes touching the viewport. Not counted again while a lot of active nodes move as one.
     pub visible_nodes: u32,
@@ -61,10 +68,12 @@ impl RenderStats {
 
 /// Draws one [`Scene`] onto a canvas.
 ///
-/// Dense scenes are drawn into a texture once, and copied from there while the camera moves.
+/// Dense scenes, and paths that cover the screen several times, are drawn into a texture once, and
+/// copied from there while the camera moves.
 ///
 /// Survives a lost WebGL context: frames are skipped until the browser restores it. Browsers only
-/// do so if the page calls `preventDefault()` on the canvas's `webglcontextlost` event.
+/// do so if the page calls `preventDefault()` on the canvas's `webglcontextlost` event. Images have
+/// to be uploaded again afterwards, since the renderer keeps no copy of their pixels.
 pub struct WebGl2Renderer {
     canvas: HtmlCanvasElement,
     gl: Gl,
@@ -146,18 +155,78 @@ impl WebGl2Renderer {
         self.sandwich.set_active(ids);
     }
 
-    /// Draws a frame. Consumes the scene's dirty flags, so use one renderer per scene.
-    pub fn render(&mut self, scene: &mut Scene, camera: &Camera) -> RenderStats {
-        let gl = &self.gl;
-        if gl.is_context_lost() {
-            self.gpu = None;
-            return RenderStats::default();
+    /// Adds or replaces an image from straight RGBA bytes, rows from top to bottom. Does nothing while
+    /// the context is lost.
+    pub fn upload_image_rgba(
+        &mut self,
+        id: u32,
+        width: u32,
+        height: u32,
+        rgba: &[u8],
+    ) -> Result<(), RendererError> {
+        self.upload_image(id, [width, height], ImagePixels::Rgba(rgba))
+    }
+
+    /// Adds or replaces an image from anything `texImage2D` takes, such as an `HTMLImageElement`,
+    /// `HTMLCanvasElement`, `OffscreenCanvas`, or `ImageBitmap`. Its pixels never pass through WASM
+    /// memory. Does nothing while the context is lost.
+    pub fn upload_image_source(
+        &mut self,
+        id: u32,
+        width: u32,
+        height: u32,
+        source: &Object,
+    ) -> Result<(), RendererError> {
+        self.upload_image(id, [width, height], ImagePixels::Source(source))
+    }
+
+    fn upload_image(
+        &mut self,
+        id: u32,
+        size: [u32; 2],
+        pixels: ImagePixels<'_>,
+    ) -> Result<(), RendererError> {
+        check_image(size, pixels, self.max_texture_size)?;
+        self.revive();
+        if let Some(gpu) = &mut self.gpu {
+            self.gl.active_texture(Gl::TEXTURE0 + IMAGE_UNIT);
+            gpu.images.upload(&self.gl, id, size, pixels)?;
+            self.drop_copies();
         }
-        let restored = self.gpu.is_none();
-        if restored {
-            self.gpu = Gpu::new(gl).ok();
+        Ok(())
+    }
+
+    /// Frees an image. Nodes showing it stay, but draw nothing until it is uploaded again.
+    pub fn remove_image(&mut self, id: u32) {
+        let gpu = self.gpu.as_mut();
+        if gpu.is_some_and(|gpu| gpu.images.remove(&self.gl, id)) {
+            self.drop_copies();
+        }
+    }
+
+    /// Makes the next frame draw all layers and copies again. The scene does not know when its images
+    /// change.
+    fn drop_copies(&mut self) {
+        if let Some(gpu) = &mut self.gpu {
+            gpu.planner.invalidate();
+        }
+        self.sandwich.restart();
+    }
+
+    /// Lets go of a lost context, and starts over once it is restored.
+    fn revive(&mut self) {
+        if self.gl.is_context_lost() {
+            self.gpu = None;
+        } else if self.gpu.is_none() {
+            self.gpu = Gpu::new(&self.gl).ok();
             self.sandwich.restart();
         }
+    }
+
+    /// Draws a frame. Consumes the scene's dirty flags, so use one renderer per scene.
+    pub fn render(&mut self, scene: &mut Scene, camera: &Camera) -> RenderStats {
+        self.revive();
+        let gl = &self.gl;
         let Some(gpu) = &mut self.gpu else {
             return RenderStats::default();
         };
@@ -189,6 +258,7 @@ impl WebGl2Renderer {
                     }
                     stats.draw_calls += gpu.draw_sandwich(gl, &view, list, &self.sandwich);
                     gl.bind_vertex_array(None);
+                    gpu.scratch.trim(gl);
                     stats.visible_nodes = self.visible_nodes as u32;
                     return stats;
                 }
@@ -203,7 +273,7 @@ impl WebGl2Renderer {
         gpu.drop_stale_layers(gl);
         let (mut draw_calls, mut gpu_upload_count) = (0, 0);
         let mut prepare = |gpu: &mut Gpu, list: &mut DrawList, camera: &Camera, slack| {
-            if list.update(scene, camera, slack, max_rows) || restored {
+            if list.update(scene, camera, slack, max_rows) || !gpu.has_instances {
                 gpu_upload_count += gpu.upload_instances(gl, list);
             }
             gpu_upload_count += gpu.sync_textures(gl, &mut list.cache, max_rows);
@@ -236,9 +306,10 @@ impl WebGl2Renderer {
         }
         draw_calls += match layer {
             Some(kind) => gpu.draw_layer(gl, &view, kind),
-            None => gpu.draw_batches(gl, &view, list),
+            None => gpu.draw_list(gl, &view, list, None),
         };
         gl.bind_vertex_array(None);
+        gpu.scratch.trim(gl);
         RenderStats {
             draw_calls,
             visible_nodes: self.visible_nodes as u32,
@@ -346,13 +417,18 @@ struct Gpu {
     mask: MaskProgram,
     sdf: Program,
     slug: Program,
+    image: Program,
     sdf_instances: InstanceBuffer<SdfInstance>,
     slug_instances: InstanceBuffer<SlugInstance>,
+    image_instances: InstanceBuffer<ImageInstance>,
+    /// Whether those buffers hold a list yet.
+    has_instances: bool,
     /// Layout without attributes, for shaders that only use the vertex ID.
     no_attributes: WebGlVertexArrayObject,
     curves: DataTexture<f32>,
     bands: DataTexture<u32>,
     gradients: DataTexture<u8>,
+    images: ImageStore,
     blit: BlitProgram,
     planner: LayerPlanner,
     /// Textures of the planner's layers, by [`LayerKind`].
@@ -360,6 +436,7 @@ struct Gpu {
     /// Copies of what is below the active nodes, of those nodes, and of what is above them. Missing
     /// where there is nothing to draw.
     slices: [Option<LayerTarget>; 3],
+    scratch: ScratchPool,
 }
 
 struct GridProgram {
@@ -373,11 +450,20 @@ struct MaskProgram {
     program: Program,
     matrix: Option<WebGlUniformLocation>,
     place: Option<WebGlUniformLocation>,
+    radii: Option<WebGlUniformLocation>,
 }
 
 struct BlitProgram {
     program: Program,
     place: Option<WebGlUniformLocation>,
+    opacity: Option<WebGlUniformLocation>,
+}
+
+/// Group being drawn into its own buffer.
+struct OpenGroup {
+    opacity: f32,
+    /// Pixels it may touch, as a scissor box.
+    area: [i32; 4],
 }
 
 impl Gpu {
@@ -386,7 +472,9 @@ impl Gpu {
         let mask = Program::new(gl, &shaders::MASK)?;
         let sdf = Program::new(gl, &shaders::SDF)?;
         let slug = Program::new(gl, &shaders::SLUG)?;
+        let image = Program::new(gl, &shaders::IMAGE)?;
         let blit = Program::new(gl, &shaders::BLIT)?;
+        image.set_samplers(gl, &[("u_image", IMAGE_UNIT)]);
         blit.set_samplers(gl, &[("u_layer", LAYER_UNIT)]);
         sdf.set_samplers(gl, &[("u_gradients", GRADIENTS_UNIT)]);
         slug.set_samplers(
@@ -407,23 +495,30 @@ impl Gpu {
             mask: MaskProgram {
                 matrix: mask.uniform(gl, "u_matrix"),
                 place: mask.uniform(gl, "u_place"),
+                radii: mask.uniform(gl, "u_radii"),
                 program: mask,
             },
             sdf,
             slug,
+            image,
             sdf_instances: InstanceBuffer::new(gl)?,
             slug_instances: InstanceBuffer::new(gl)?,
+            image_instances: InstanceBuffer::new(gl)?,
+            has_instances: false,
             no_attributes: create_layout(gl)?,
             curves: DataTexture::new(gl, ATLAS_WIDTH)?,
             bands: DataTexture::new(gl, ATLAS_WIDTH)?,
             gradients: DataTexture::new(gl, GRADIENT_ATLAS_WIDTH)?,
+            images: ImageStore::default(),
             blit: BlitProgram {
                 place: blit.uniform(gl, "u_place"),
+                opacity: blit.uniform(gl, "u_opacity"),
                 program: blit,
             },
             planner: LayerPlanner::default(),
             layers: [None, None],
             slices: [None, None, None],
+            scratch: ScratchPool::default(),
         })
     }
 
@@ -433,16 +528,20 @@ impl Gpu {
             &self.mask.program,
             &self.sdf,
             &self.slug,
+            &self.image,
             &self.blit.program,
         ] {
             gl.delete_program(Some(&program.handle));
         }
         self.sdf_instances.delete(gl);
         self.slug_instances.delete(gl);
+        self.image_instances.delete(gl);
         gl.delete_vertex_array(Some(&self.no_attributes));
         self.curves.delete(gl);
         self.bands.delete(gl);
         self.gradients.delete(gl);
+        self.images.delete(gl);
+        self.scratch.delete(gl);
         for layer in self.layers.iter().chain(&self.slices).flatten() {
             layer.delete(gl);
         }
@@ -528,7 +627,7 @@ impl Gpu {
         list: &DrawList,
     ) -> Result<u32, RendererError> {
         let earlier = self.slices[slice].take();
-        if list.batches.is_empty() {
+        if list.commands.is_empty() {
             if let Some(earlier) = earlier {
                 earlier.delete(gl);
             }
@@ -540,33 +639,40 @@ impl Gpu {
     }
 
     /// Puts a frame together from the copies and the list. Returns the number of draw calls.
-    fn draw_sandwich(&self, gl: &Gl, view: &View<'_>, list: &DrawList, sandwich: &Sandwich) -> u32 {
-        let [below, moving, above] = &self.slices;
+    fn draw_sandwich(
+        &mut self,
+        gl: &Gl,
+        view: &View<'_>,
+        list: &DrawList,
+        sandwich: &Sandwich,
+    ) -> u32 {
         let screen = [0.0, 0.0, view.width as f32, view.height as f32];
-        let mut draw_calls = self.blit(gl, view, below.as_ref(), screen);
+        let copy = |gpu: &Self, slice: usize, place| {
+            gpu.blit(gl, view, gpu.slices[slice].as_ref(), place, 1.0)
+        };
+        let mut draw_calls = copy(self, BELOW, screen);
         match sandwich.middle() {
-            Some(Middle::Live(_)) => draw_calls += self.draw_batches(gl, view, list),
-            Some(Middle::Moving(copy)) => {
-                let is_shown = copy.clip.as_ref().is_none_or(|(scissor, masks)| {
+            Some(Middle::Live(_)) => draw_calls += self.draw_list(gl, view, list, None),
+            Some(Middle::Moving(moving)) => {
+                let is_shown = moving.clip.as_ref().is_none_or(|(scissor, masks)| {
                     draw_calls += masks.len() as u32;
                     self.apply_clip(gl, view, *scissor, masks)
                 });
                 if is_shown {
-                    let place = copy.place(view.camera);
-                    draw_calls += self.blit(gl, view, moving.as_ref(), place);
+                    draw_calls += copy(self, MOVING, moving.place(view.camera));
                 }
             }
             None => {}
         }
         gl.disable(Gl::SCISSOR_TEST);
         gl.disable(Gl::STENCIL_TEST);
-        draw_calls + self.blit(gl, view, above.as_ref(), screen)
+        draw_calls + copy(self, ABOVE, screen)
     }
 
     /// Draws the list into a texture, reusing an earlier one if it fits. Also returns the number of
     /// draw calls.
     fn bake(
-        &self,
+        &mut self,
         gl: &Gl,
         earlier: Option<LayerTarget>,
         layer: &LayerView,
@@ -591,7 +697,7 @@ impl Gpu {
         };
         gl.bind_framebuffer(Gl::FRAMEBUFFER, Some(&target.framebuffer));
         view.clear(gl, Color::TRANSPARENT);
-        let draw_calls = self.draw_batches(gl, &view, list);
+        let draw_calls = self.draw_list(gl, &view, list, Some(&target.framebuffer));
         gl.bind_framebuffer(Gl::FRAMEBUFFER, None);
         Ok((target, draw_calls))
     }
@@ -617,7 +723,7 @@ impl Gpu {
     fn blit_layer(&self, gl: &Gl, view: &View<'_>, kind: LayerKind) -> u32 {
         self.planner.view(kind).map_or(0, |layer| {
             let target = self.layers[kind as usize].as_ref();
-            self.blit(gl, view, target, layer.place(view.camera))
+            self.blit(gl, view, target, layer.place(view.camera), 1.0)
         })
     }
 
@@ -629,12 +735,14 @@ impl Gpu {
         view: &View<'_>,
         target: Option<&LayerTarget>,
         [x, y, width, height]: [f32; 4],
+        opacity: f32,
     ) -> u32 {
         let Some(target) = target else {
             return 0;
         };
         view.apply(gl, &self.blit.program);
         gl.uniform4f(self.blit.place.as_ref(), x, y, width, height);
+        gl.uniform1f(self.blit.opacity.as_ref(), opacity);
         gl.active_texture(Gl::TEXTURE0 + LAYER_UNIT);
         gl.bind_texture(Gl::TEXTURE_2D, Some(&target.texture));
         gl.bind_vertex_array(Some(&self.no_attributes));
@@ -643,7 +751,8 @@ impl Gpu {
     }
 
     /// Returns the number of uploads.
-    fn upload_instances(&self, gl: &Gl, list: &DrawList) -> u32 {
+    fn upload_instances(&mut self, gl: &Gl, list: &DrawList) -> u32 {
+        self.has_instances = true;
         let mut uploads = 0;
         if !list.sdf.is_empty() {
             self.sdf_instances.upload(gl, &list.sdf);
@@ -651,6 +760,10 @@ impl Gpu {
         }
         if !list.slug.is_empty() {
             self.slug_instances.upload(gl, &list.slug);
+            uploads += 1;
+        }
+        if !list.images.is_empty() {
+            self.image_instances.upload(gl, &list.images);
             uploads += 1;
         }
         uploads
@@ -719,12 +832,66 @@ impl Gpu {
         1
     }
 
+    /// Runs the list's commands on `target`, which has to be bound, or the canvas if there is none.
     /// Returns the number of draw calls.
-    fn draw_batches(&self, gl: &Gl, view: &View<'_>, list: &DrawList) -> u32 {
+    ///
+    /// Groups go through scratch buffers that show the same view, so nothing in them has to know.
+    /// They are left out when they are off screen, or when the GPU has no memory for the buffer.
+    fn draw_list(
+        &mut self,
+        gl: &Gl,
+        view: &View<'_>,
+        list: &DrawList,
+        target: Option<&WebGlFramebuffer>,
+    ) -> u32 {
+        /// Makes the next batch apply its clip, whatever it is.
+        const UNKNOWN: usize = usize::MAX;
+        let needs_stencil = !list.masks.is_empty();
+        let fringe = GROUP_FRINGE / view.camera.pixel_scale();
+        let mut open: Vec<OpenGroup> = Vec::new();
+        // Levels below the outermost group that is left out, starting at one.
+        let mut skipped = 0;
         let mut draw_calls = 0;
         // Clip in effect, and whether it leaves anything on screen. Starts unclipped.
         let mut current = (0, true);
-        for batch in &list.batches {
+        for command in &list.commands {
+            let batch = match command {
+                DrawCommand::PushGroup(_) if skipped > 0 => {
+                    skipped += 1;
+                    continue;
+                }
+                DrawCommand::PopGroup if skipped > 0 => {
+                    skipped -= 1;
+                    continue;
+                }
+                DrawCommand::Batch(_) if skipped > 0 => continue,
+                DrawCommand::PushGroup(group) => {
+                    let bounds = group.bounds.expand(fringe);
+                    let area = scissor_box(bounds, view.camera, view.width, view.height);
+                    let started = area.filter(|area| {
+                        self.start_group(gl, view, *area, open.len(), needs_stencil)
+                    });
+                    if let Some(area) = started {
+                        let opacity = group.opacity;
+                        open.push(OpenGroup { opacity, area });
+                    } else {
+                        skipped = 1;
+                        // A failed attempt may have unbound it.
+                        self.bind_level(gl, open.len(), target);
+                    }
+                    current.0 = UNKNOWN;
+                    continue;
+                }
+                DrawCommand::PopGroup => {
+                    if let Some(group) = open.pop() {
+                        self.bind_level(gl, open.len(), target);
+                        draw_calls += self.finish_group(gl, view, &group, open.len());
+                        current.0 = UNKNOWN;
+                    }
+                    continue;
+                }
+                DrawCommand::Batch(batch) => batch,
+            };
             if batch.clip != current.0 {
                 let clip = &list.clips[batch.clip];
                 let masks = &list.masks[clip.masks.clone()];
@@ -746,6 +913,15 @@ impl Gpu {
                     view.apply(gl, &self.slug);
                     self.slug_instances.bind(gl, batch.start);
                 }
+                BatchKind::Image(id) => {
+                    let Some(texture) = self.images.get(id) else {
+                        continue;
+                    };
+                    view.apply(gl, &self.image);
+                    gl.active_texture(Gl::TEXTURE0 + IMAGE_UNIT);
+                    gl.bind_texture(Gl::TEXTURE_2D, Some(texture));
+                    self.image_instances.bind(gl, batch.start);
+                }
             }
             gl.draw_arrays_instanced(Gl::TRIANGLE_STRIP, 0, 4, batch.count as i32);
             draw_calls += 1;
@@ -753,8 +929,61 @@ impl Gpu {
         draw_calls
     }
 
-    /// Limits drawing to a clip: upright frames with the scissor, rotated ones by counting how
-    /// many of them cover each pixel in the stencil buffer. Returns false when nothing is left.
+    /// Binds the framebuffer in use while `depth` groups are open.
+    fn bind_level(&self, gl: &Gl, depth: usize, target: Option<&WebGlFramebuffer>) {
+        let scratch = depth
+            .checked_sub(1)
+            .and_then(|above| self.scratch.get(above));
+        let framebuffer = scratch.map_or(target, |scratch| Some(&scratch.framebuffer));
+        gl.bind_framebuffer(Gl::FRAMEBUFFER, framebuffer);
+    }
+
+    /// Redirects drawing to the scratch buffer below `depth` open groups, with an area emptied for
+    /// the next one. Returns false if there is no such buffer.
+    fn start_group(
+        &mut self,
+        gl: &Gl,
+        view: &View<'_>,
+        [x, y, width, height]: [i32; 4],
+        depth: usize,
+        needs_stencil: bool,
+    ) -> bool {
+        gl.active_texture(Gl::TEXTURE0 + LAYER_UNIT);
+        let size = [view.width, view.height];
+        if self
+            .scratch
+            .reserve(gl, depth, size, needs_stencil)
+            .is_err()
+        {
+            return false;
+        }
+        self.bind_level(gl, depth + 1, None);
+        gl.enable(Gl::SCISSOR_TEST);
+        gl.scissor(x, y, width, height);
+        gl.clear_color(0.0, 0.0, 0.0, 0.0);
+        // Clips clear the stencil buffer themselves.
+        gl.clear(Gl::COLOR_BUFFER_BIT);
+        true
+    }
+
+    /// Copies a scratch buffer to the bound framebuffer. Returns the number of draw calls.
+    fn finish_group(&self, gl: &Gl, view: &View<'_>, group: &OpenGroup, depth: usize) -> u32 {
+        let Some(scratch) = self.scratch.get(depth) else {
+            return 0;
+        };
+        gl.disable(Gl::STENCIL_TEST);
+        gl.enable(Gl::SCISSOR_TEST);
+        let [x, y, width, height] = group.area;
+        gl.scissor(x, y, width, height);
+        // The buffer may be larger than the view. They share the bottom left corner.
+        let [width, height] = scratch.size();
+        let top = view.height - height;
+        let place = [0.0, top as f32, width as f32, height as f32];
+        self.blit(gl, view, Some(scratch), place, group.opacity)
+    }
+
+    /// Limits drawing to a clip: upright frames with the scissor, rotated and rounded ones by counting
+    /// how many of them cover each pixel in the stencil buffer. Returns false when nothing is left.
     fn apply_clip(&self, gl: &Gl, view: &View<'_>, scissor: Aabb, masks: &[ClipMask]) -> bool {
         let Some([x, y, width, height]) =
             scissor_box(scissor, view.camera, view.width, view.height)
@@ -776,11 +1005,13 @@ impl Gpu {
         gl.stencil_op(Gl::KEEP, Gl::KEEP, Gl::INCR);
         view.apply(gl, &self.mask.program);
         gl.bind_vertex_array(Some(&self.no_attributes));
-        for ClipMask { world, size } in masks {
+        for ClipMask { world, size, radii } in masks {
             let [a, b, c, d] = matrix_of(world);
             gl.uniform4f(self.mask.matrix.as_ref(), a, b, c, d);
             let place = self.mask.place.as_ref();
             gl.uniform4f(place, world.tx, world.ty, size[0], size[1]);
+            let [tl, tr, br, bl] = *radii;
+            gl.uniform4f(self.mask.radii.as_ref(), tl, tr, br, bl);
             gl.draw_arrays(Gl::TRIANGLE_STRIP, 0, 4);
         }
         gl.color_mask(true, true, true, true);

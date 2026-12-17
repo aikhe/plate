@@ -10,8 +10,8 @@ use plate_scene::{
 
 use crate::geometry_cache::{GeometryCache, PaintSlot};
 use crate::instance::{
-    encode_paint, encode_shape, matrix_of, position_code, stroke_flags, PaintData, SdfInstance,
-    SlugInstance, FLAG_CHECKERBOARD, FLAG_ELLIPSE,
+    encode_paint, encode_shape, matrix_of, position_code, stroke_flags, ImageInstance, PaintData,
+    SdfInstance, SlugInstance, FLAG_CHECKERBOARD, FLAG_ELLIPSE,
 };
 
 /// Zooming in by more than this rebuilds the list, which culls again and refines curves.
@@ -46,6 +46,8 @@ impl Slack {
 pub enum BatchKind {
     Sdf,
     Slug,
+    /// Parts of the image with this ID.
+    Image(u32),
 }
 
 /// Neighboring instances of one kind with the same clip. Takes one draw call.
@@ -58,11 +60,31 @@ pub struct Batch {
     pub count: usize,
 }
 
-/// Rotated frame that has to go through the stencil buffer.
+/// Drawn together at full opacity, and then faded as a whole.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Group {
+    pub opacity: f32,
+    /// World area of everything in it, already cut to its clips.
+    pub bounds: Aabb,
+}
+
+/// Commands run in order. Groups may contain other groups.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum DrawCommand {
+    Batch(Batch),
+    /// Redirects drawing to an empty buffer.
+    PushGroup(Group),
+    /// Copies the innermost buffer to the one below it.
+    PopGroup,
+}
+
+/// Rotated or rounded frame that has to go through the stencil buffer.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ClipMask {
     pub world: Affine2D,
     pub size: [f32; 2],
+    /// Already shrunk to fit.
+    pub radii: [f32; 4],
 }
 
 /// Area left over by a chain of nested clipping frames.
@@ -70,7 +92,7 @@ pub struct ClipMask {
 pub struct Clip {
     /// World-space intersection of all axis-aligned frames, which a scissor can handle.
     pub scissor: Aabb,
-    /// Rotated frames, as a range of [`DrawList::masks`].
+    /// Rotated and rounded frames, as a range of [`DrawList::masks`].
     pub masks: Range<usize>,
 }
 
@@ -79,6 +101,16 @@ impl Clip {
         scissor: Aabb::INFINITE,
         masks: 0..0,
     };
+}
+
+/// Group that may still get more content.
+#[derive(Debug)]
+struct OpenGroup {
+    id: NodeId,
+    /// Index of its [`DrawCommand::PushGroup`].
+    start: usize,
+    /// Instances and nested groups directly in it.
+    items: usize,
 }
 
 /// What the current list was built for.
@@ -97,13 +129,16 @@ pub struct DrawList {
     pub cache: GeometryCache,
     pub sdf: Vec<SdfInstance>,
     pub slug: Vec<SlugInstance>,
-    pub batches: Vec<Batch>,
+    pub images: Vec<ImageInstance>,
+    pub commands: Vec<DrawCommand>,
     /// The first entry clips nothing.
     pub clips: Vec<Clip>,
     pub masks: Vec<ClipMask>,
     /// Curves in all drawn paths.
     pub curve_count: u32,
     clip_of_frame: HashMap<NodeId, usize>,
+    /// Outermost first. Empty once the list is built.
+    open_groups: Vec<OpenGroup>,
     /// Gone after [`DrawList::fill`], which holds no view of the scene.
     built: Option<Built>,
 }
@@ -192,7 +227,8 @@ impl DrawList {
     ) {
         self.sdf.clear();
         self.slug.clear();
-        self.batches.clear();
+        self.images.clear();
+        self.commands.clear();
         self.masks.clear();
         self.clips.clear();
         self.clips.push(Clip::NONE);
@@ -214,11 +250,118 @@ impl DrawList {
             if is_speck && !matches!(node.shape, Shape::Frame { .. }) {
                 continue;
             }
-            self.push_node(resolved, node, max_scale);
+            // The group takes care of the node's own opacity.
+            let (group, opacity) = if node.is_isolated() {
+                (Some(resolved.id), 1.0)
+            } else {
+                (resolved.group, resolved.group_opacity)
+            };
+            self.enter_group(scene, group);
+            let item = Item {
+                resolved,
+                opacity: opacity.min(1.0),
+            };
+            self.push_node(&item, node, max_scale);
+        }
+        self.close_groups(0);
+    }
+
+    /// Closes and opens groups until `group` is the innermost open one.
+    fn enter_group(&mut self, scene: &Scene, group: Option<NodeId>) {
+        if self.open_groups.last().map(|open| open.id) == group {
+            return;
+        }
+        let mut missing = Vec::new();
+        let mut kept = 0;
+        for group in scene.groups_from(group) {
+            let depth = self
+                .open_groups
+                .iter()
+                .rposition(|open| open.id == group.id);
+            if let Some(depth) = depth {
+                kept = depth + 1;
+                break;
+            }
+            missing.push(group);
+        }
+        self.close_groups(kept);
+        for group in missing.into_iter().rev() {
+            self.open_groups.push(OpenGroup {
+                id: group.id,
+                start: self.commands.len(),
+                items: 0,
+            });
+            self.commands.push(DrawCommand::PushGroup(Group {
+                opacity: group.group_opacity.min(1.0),
+                bounds: Aabb::EMPTY,
+            }));
         }
     }
 
-    fn push_node(&mut self, resolved: &ResolvedNode, node: &SceneNode, max_scale: f32) {
+    /// Closes the innermost groups until `kept` are left. Groups with a single item go away, since
+    /// the item can fade on its own.
+    fn close_groups(&mut self, kept: usize) {
+        while self.open_groups.len() > kept {
+            let Some(OpenGroup { start, items, .. }) = self.open_groups.pop() else {
+                return;
+            };
+            let DrawCommand::PushGroup(group) = self.commands[start] else {
+                return;
+            };
+            match items {
+                0 => self.commands.truncate(start),
+                1 => {
+                    self.commands.remove(start);
+                    self.fade_command(start, group.opacity);
+                    self.merge_batch(start);
+                }
+                _ => self.commands.push(DrawCommand::PopGroup),
+            }
+            if let (Some(outer), true) = (self.open_groups.last_mut(), items > 0) {
+                outer.items += 1;
+                let start = outer.start;
+                self.grow_group(start, group.bounds);
+            }
+        }
+    }
+
+    /// Fades the only item of a group.
+    fn fade_command(&mut self, index: usize, by: f32) {
+        let opacity = match &mut self.commands[index] {
+            DrawCommand::PushGroup(nested) => &mut nested.opacity,
+            DrawCommand::Batch(Batch { kind, start, .. }) => match kind {
+                BatchKind::Sdf => &mut self.sdf[*start].opacity,
+                BatchKind::Slug => &mut self.slug[*start].opacity,
+                BatchKind::Image(_) => &mut self.images[*start].opacity,
+            },
+            DrawCommand::PopGroup => return,
+        };
+        *opacity *= by;
+    }
+
+    /// Joins the last batch with the one before it, if they only differ in their instances.
+    fn merge_batch(&mut self, index: usize) {
+        if index == 0 || index + 1 != self.commands.len() {
+            return;
+        }
+        let DrawCommand::Batch(last) = self.commands[index] else {
+            return;
+        };
+        if let DrawCommand::Batch(before) = &mut self.commands[index - 1] {
+            if before.kind == last.kind && before.clip == last.clip {
+                before.count += last.count;
+                self.commands.pop();
+            }
+        }
+    }
+
+    fn grow_group(&mut self, start: usize, area: Aabb) {
+        if let DrawCommand::PushGroup(group) = &mut self.commands[start] {
+            group.bounds = group.bounds.union(area);
+        }
+    }
+
+    fn push_node(&mut self, item: &Item<'_>, node: &SceneNode, max_scale: f32) {
         let fill = node.fill.as_ref();
         let stroke = node
             .stroke
@@ -226,9 +369,31 @@ impl DrawList {
             .filter(|stroke| stroke.width.is_finite() && stroke.width > 0.0);
         let primitive = match &node.shape {
             Shape::Path(path) => {
-                self.push_path(resolved, path, fill, stroke, max_scale);
+                self.push_path(item, path, fill, stroke, max_scale);
                 return;
             }
+            Shape::Image {
+                image_id,
+                width,
+                height,
+                uv,
+                pixelated,
+            } => {
+                if *width > 0.0 && *height > 0.0 {
+                    let world = &item.resolved.world;
+                    self.batch(item, BatchKind::Image(*image_id), node.shape.bounds());
+                    self.images.push(ImageInstance {
+                        matrix: matrix_of(world),
+                        translate: [world.tx, world.ty],
+                        size: [*width, *height],
+                        uv: *uv,
+                        opacity: item.opacity,
+                        pixelated: f32::from(u8::from(*pixelated)),
+                    });
+                }
+                return;
+            }
+            Shape::Group => return,
             Shape::Rect {
                 width,
                 height,
@@ -248,13 +413,14 @@ impl DrawList {
             Shape::Frame {
                 width,
                 height,
+                radii,
                 background,
                 show_checkerboard,
                 ..
             } => {
                 let frame = Primitive {
                     size: [*width, *height],
-                    radii: [0.0; 4],
+                    radii: sdf::fit_radii(*width, *height, *radii),
                     flags: 0,
                     bounds: node.shape.bounds(),
                 };
@@ -268,24 +434,25 @@ impl DrawList {
                         ..frame
                     };
                     let color = Paint::Solid(background.unwrap_or(Color::TRANSPARENT));
-                    self.push_sdf(resolved, &backdrop, Some(&color), None);
+                    self.push_sdf(item, &backdrop, Some(&color), None);
                 }
                 frame
             }
         };
         if fill.is_some() || stroke.is_some() {
-            self.push_sdf(resolved, &primitive, fill, stroke);
+            self.push_sdf(item, &primitive, fill, stroke);
         }
     }
 
     fn push_sdf(
         &mut self,
-        resolved: &ResolvedNode,
+        item: &Item<'_>,
         primitive: &Primitive,
         fill: Option<&Paint>,
         stroke: Option<&Stroke>,
     ) {
-        let (id, world, bounds) = (resolved.id, &resolved.world, primitive.bounds);
+        let (id, world) = (item.resolved.id, &item.resolved.world);
+        let bounds = primitive.bounds;
         let stroke_paint = stroke.map(|stroke| &stroke.paint);
         let (fill, fill_code) = self.paint(id, PaintSlot::Fill, fill, bounds);
         let (stroke_paint, stroke_code) = self.paint(id, PaintSlot::Stroke, stroke_paint, bounds);
@@ -298,14 +465,14 @@ impl DrawList {
             StrokePosition::Inside => 0.0,
             StrokePosition::Outside => width,
         };
-        self.batch(resolved, BatchKind::Sdf, bounds.expand(reach));
+        self.batch(item, BatchKind::Sdf, bounds.expand(reach));
         self.sdf.push(SdfInstance {
             matrix: matrix_of(world),
             translate: [world.tx, world.ty],
             size: primitive.size,
             radii: primitive.radii,
             stroke_width: width,
-            opacity: resolved.opacity.min(1.0),
+            opacity: item.opacity,
             fill,
             stroke: stroke_paint,
             flags: primitive.flags | stroke_flags(position, join),
@@ -316,13 +483,13 @@ impl DrawList {
 
     fn push_path(
         &mut self,
-        resolved: &ResolvedNode,
+        item: &Item<'_>,
         path: &PathData,
         fill: Option<&Paint>,
         stroke: Option<&Stroke>,
         max_scale: f32,
     ) {
-        let (id, world) = (resolved.id, &resolved.world);
+        let (id, world) = (item.resolved.id, &item.resolved.world);
         let stretch = world.a.hypot(world.b).max(world.c.hypot(world.d));
         let scale = stretch * max_scale;
 
@@ -356,11 +523,11 @@ impl DrawList {
         let stroke_paint = stroke.map(|stroke| &stroke.paint);
         let (fill, fill_code) = self.paint(id, PaintSlot::Fill, fill, bounds);
         let (stroke, stroke_code) = self.paint(id, PaintSlot::Stroke, stroke_paint, bounds);
-        self.batch(resolved, BatchKind::Slug, covered);
+        self.batch(item, BatchKind::Slug, covered);
         self.slug.push(SlugInstance {
             matrix: matrix_of(world),
             translate: [world.tx, world.ty],
-            opacity: resolved.opacity.min(1.0),
+            opacity: item.opacity,
             fill_bounds,
             stroke_bounds,
             fill,
@@ -384,30 +551,42 @@ impl DrawList {
     }
 
     /// Counts one more instance covering `local_bounds`, in the current batch if possible.
-    fn batch(&mut self, resolved: &ResolvedNode, kind: BatchKind, local_bounds: Aabb) {
+    fn batch(&mut self, item: &Item<'_>, kind: BatchKind, local_bounds: Aabb) {
+        let resolved = item.resolved;
+        if let Some(group) = self.open_groups.last_mut() {
+            group.items += 1;
+            let start = group.start;
+            self.grow_group(start, resolved.bounds);
+        }
+        let current = match self.commands.last_mut() {
+            Some(DrawCommand::Batch(batch)) => Some(batch),
+            _ => None,
+        };
+
         let mut clip = 0;
         let frame = resolved.clip;
         if let Some(&index) = frame.and_then(|frame| self.clip_of_frame.get(&frame)) {
             let Clip { scissor, masks } = &self.clips[index];
             // Children well inside their frame look the same either way, so they join whichever
             // batch came before them.
-            let is_active = self.batches.last().is_some_and(|last| last.clip == index);
+            let is_active = current.as_ref().is_some_and(|batch| batch.clip == index);
             let world_bounds = resolved.world.transform_aabb(local_bounds);
             if is_active || !masks.is_empty() || !scissor.contains(world_bounds) {
                 clip = index;
             }
         }
-        match self.batches.last_mut() {
-            Some(last) if last.kind == kind && last.clip == clip => last.count += 1,
-            _ => self.batches.push(Batch {
+        match current {
+            Some(batch) if batch.kind == kind && batch.clip == clip => batch.count += 1,
+            _ => self.commands.push(DrawCommand::Batch(Batch {
                 kind,
                 clip,
                 start: match kind {
                     BatchKind::Sdf => self.sdf.len(),
                     BatchKind::Slug => self.slug.len(),
+                    BatchKind::Image(_) => self.images.len(),
                 },
                 count: 1,
-            }),
+            })),
         }
     }
 
@@ -428,7 +607,7 @@ impl DrawList {
 }
 
 /// Walks up the clipping frames that `is_clipping`, starting at `frame`. Returns the area upright
-/// ones leave in world space, and adds the rotated ones to `masks`.
+/// ones leave in world space, and adds the rotated and rounded ones to `masks`.
 pub fn collect_clips(
     scene: &Scene,
     frame: NodeId,
@@ -441,17 +620,37 @@ pub fn collect_clips(
         let Some(node) = scene.get(resolved.id) else {
             continue;
         };
-        let bounds = node.shape.bounds();
-        if is_axis_aligned(&resolved.world) {
-            scissor = scissor.intersection(resolved.world.transform_aabb(bounds));
-        } else {
+        let Shape::Frame {
+            width,
+            height,
+            radii,
+            ..
+        } = node.shape
+        else {
+            continue;
+        };
+        let radii = sdf::fit_radii(width, height, radii);
+        let is_upright = is_axis_aligned(&resolved.world);
+        if is_upright {
+            let area = resolved.world.transform_aabb(node.shape.bounds());
+            scissor = scissor.intersection(area);
+        }
+        if !is_upright || radii != [0.0; 4] {
             masks.push(ClipMask {
                 world: resolved.world,
-                size: [bounds.width(), bounds.height()],
+                size: [width, height],
+                radii,
             });
         }
     }
     scissor
+}
+
+/// A node with the opacity it has within its group.
+#[derive(Clone, Copy)]
+struct Item<'a> {
+    resolved: &'a ResolvedNode,
+    opacity: f32,
 }
 
 /// Geometry shared by a frame's backdrop and its own paints.
@@ -539,11 +738,59 @@ mod tests {
             ..SceneNode::new(Shape::Frame {
                 width: 100.0,
                 height: 100.0,
+                radii: [0.0; 4],
                 background: Some(Color::WHITE),
                 clip: true,
                 show_checkerboard: false,
             })
         }
+    }
+
+    fn image(image_id: u32, x: f32) -> SceneNode {
+        let shape = Shape::Image {
+            image_id,
+            width: 10.0,
+            height: 10.0,
+            uv: Shape::FULL_UV,
+            pixelated: false,
+        };
+        SceneNode {
+            transform: Affine2D::translate(x, 0.0),
+            ..SceneNode::new(shape)
+        }
+    }
+
+    fn faded(node: SceneNode) -> SceneNode {
+        SceneNode {
+            opacity: 0.5,
+            ..node
+        }
+    }
+
+    fn within(parent: NodeId, node: SceneNode) -> SceneNode {
+        SceneNode {
+            parent: Some(parent),
+            ..node
+        }
+    }
+
+    /// Batches of a list without groups.
+    fn batches(list: &DrawList) -> Vec<Batch> {
+        let batch = |command: &DrawCommand| match command {
+            DrawCommand::Batch(batch) => *batch,
+            other => panic!("expected a batch, got {other:?}"),
+        };
+        list.commands.iter().map(batch).collect()
+    }
+
+    /// Instance counts of batches, and the opacities of groups around them.
+    fn outline(list: &DrawList) -> String {
+        let commands = list.commands.iter().map(|command| match command {
+            DrawCommand::Batch(batch) => batch.count.to_string(),
+            DrawCommand::PushGroup(group) => format!("{}(", group.opacity),
+            DrawCommand::PopGroup => ")".to_owned(),
+        });
+        commands.collect::<Vec<_>>().join(" ")
     }
 
     fn built(scene: &mut Scene) -> DrawList {
@@ -573,7 +820,7 @@ mod tests {
             count,
         };
         assert_eq!(
-            list.batches,
+            batches(&list),
             [
                 batch(BatchKind::Sdf, 0, 3),
                 batch(BatchKind::Slug, 0, 2),
@@ -596,7 +843,7 @@ mod tests {
         }
         let list = built(&mut scene);
         // The backdrop and the first child need no clip.
-        let batches: Vec<_> = list.batches.iter().map(|b| (b.clip, b.count)).collect();
+        let batches: Vec<_> = batches(&list).iter().map(|b| (b.clip, b.count)).collect();
         assert_eq!(batches, [(0, 2), (1, 2)]);
         let area = Aabb::from_xywh(200.0, 100.0, 100.0, 100.0);
         assert_eq!(list.clips[1].scissor, area);
@@ -617,7 +864,7 @@ mod tests {
         // Not a child, so it must not end up clipped.
         scene.insert(rect(95.0, 0.0));
         let list = built(&mut scene);
-        let batches: Vec<_> = list.batches.iter().map(|b| (b.clip, b.count)).collect();
+        let batches: Vec<_> = batches(&list).iter().map(|b| (b.clip, b.count)).collect();
         assert_eq!(batches, [(0, 1), (1, 20), (0, 1)]);
     }
 
@@ -658,7 +905,7 @@ mod tests {
             ..rect(20.0, 20.0)
         });
         let list = built(&mut scene);
-        let clip = &list.clips[list.batches.last().unwrap().clip];
+        let clip = &list.clips[batches(&list).last().unwrap().clip];
         assert_eq!(clip.scissor, Aabb::from_xywh(0.0, 0.0, 100.0, 100.0));
         let masks = &list.masks[clip.masks.clone()];
         assert_eq!(masks.len(), 1);
@@ -728,7 +975,122 @@ mod tests {
             ..rect(0.0, 0.0)
         });
         scene.insert(filled(Shape::Path(PathData::default()), 0.0, 0.0));
-        assert!(built(&mut scene).batches.is_empty());
+        // Containers keep quiet too, whether they fade or not.
+        let group = scene.insert(faded(SceneNode::new(Shape::Group)));
+        scene.insert(within(group, SceneNode::new(Shape::Group)));
+        assert!(built(&mut scene).commands.is_empty());
+    }
+
+    #[test]
+    fn images_batch_by_their_texture() {
+        let mut scene = Scene::new();
+        for (id, x) in [(1, 0.0), (1, 20.0), (2, 40.0)] {
+            scene.insert(image(id, x));
+        }
+        scene.insert(rect(60.0, 0.0));
+        let list = built(&mut scene);
+        let kinds: Vec<_> = batches(&list).iter().map(|b| (b.kind, b.count)).collect();
+        let [one, two] = [1, 2].map(BatchKind::Image);
+        assert_eq!(kinds, [(one, 2), (two, 1), (BatchKind::Sdf, 1)]);
+        assert_eq!(list.images[1].translate, [20.0, 0.0]);
+
+        // Frames clip them like anything else.
+        let mut scene = Scene::new();
+        let parent = scene.insert(frame(Affine2D::identity()));
+        scene.insert(within(parent, image(1, 95.0)));
+        assert_eq!(batches(&built(&mut scene))[1].clip, 1);
+    }
+
+    #[test]
+    fn only_groups_with_several_items_are_isolated() {
+        let mut scene = Scene::new();
+        scene.insert(rect(0.0, 50.0));
+        let group = scene.insert(faded(SceneNode::new(Shape::Group)));
+        scene.insert(within(group, rect(0.0, 0.0)));
+        scene.insert(rect(0.0, 60.0));
+        // A single child fades on its own, and still shares a batch with its neighbors.
+        let list = built(&mut scene);
+        assert_eq!(outline(&list), "3");
+        assert_eq!(list.sdf[1].opacity, 0.5);
+
+        let second = scene.insert(within(group, faded(rect(5.0, 0.0))));
+        let list = built(&mut scene);
+        assert_eq!(outline(&list), "1 0.5( 2 ) 1");
+        let opacities: Vec<f32> = list.sdf.iter().map(|sdf| sdf.opacity).collect();
+        assert_eq!(opacities, [1.0, 1.0, 0.5, 1.0]);
+        let DrawCommand::PushGroup(pushed) = list.commands[1] else {
+            panic!("expected a group");
+        };
+        assert_eq!(pushed.bounds, Aabb::from_xywh(0.0, 0.0, 15.0, 10.0));
+
+        // Off screen nodes do not count.
+        scene.set_transform(second, Affine2D::translate(9000.0, 0.0));
+        assert_eq!(outline(&built(&mut scene)), "3");
+        scene.set_transform(second, Affine2D::identity());
+        scene.update(group, |node| node.opacity = 1.0);
+        assert_eq!(outline(&built(&mut scene)), "4");
+        scene.update(group, |node| node.opacity = 0.0);
+        assert_eq!(outline(&built(&mut scene)), "2");
+    }
+
+    #[test]
+    fn nested_groups_collapse_where_they_can() {
+        let mut scene = Scene::new();
+        let outer = scene.insert(faded(SceneNode::new(Shape::Group)));
+        let inner = scene.insert(within(outer, faded(SceneNode::new(Shape::Group))));
+        for x in [0.0, 5.0] {
+            scene.insert(within(inner, rect(x, 0.0)));
+        }
+        assert_eq!(outline(&built(&mut scene)), "0.25( 2 )");
+        scene.insert(within(outer, rect(50.0, 0.0)));
+        let list = built(&mut scene);
+        assert_eq!(outline(&list), "0.5( 0.5( 2 ) 1 )");
+        let DrawCommand::PushGroup(pushed) = list.commands[0] else {
+            panic!("expected a group");
+        };
+        assert_eq!(pushed.bounds, Aabb::from_xywh(0.0, 0.0, 60.0, 10.0));
+        // Goes back out to a group that was open before, and into a new one.
+        let last = scene.insert(within(outer, faded(SceneNode::new(Shape::Group))));
+        scene.insert(within(last, triangle(true)));
+        scene.insert(within(last, image(1, 0.0)));
+        let list = built(&mut scene);
+        assert_eq!(outline(&list), "0.5( 0.5( 2 ) 1 0.5( 1 1 ) )");
+    }
+
+    #[test]
+    fn faded_frames_take_their_backdrop_along() {
+        let mut scene = Scene::new();
+        let parent = scene.insert(faded(frame(Affine2D::identity())));
+        let list = built(&mut scene);
+        assert_eq!(outline(&list), "1");
+        assert_eq!(list.sdf[0].opacity, 0.5);
+        // Border and backdrop are two instances.
+        scene.update(parent, |node| {
+            node.stroke = Some(Stroke::new(Color::BLACK, 2.0));
+        });
+        assert_eq!(outline(&built(&mut scene)), "0.5( 2 )");
+        scene.update(parent, |node| node.stroke = None);
+        scene.insert(within(parent, rect(95.0, 0.0)));
+        let list = built(&mut scene);
+        assert_eq!(outline(&list), "0.5( 1 1 )");
+        assert!(list.sdf.iter().all(|sdf| sdf.opacity == 1.0));
+    }
+
+    #[test]
+    fn rounded_frames_clip_with_a_mask() {
+        let mut scene = Scene::new();
+        let mut rounded = frame(Affine2D::identity());
+        if let Shape::Frame { radii, .. } = &mut rounded.shape {
+            *radii = [80.0, 80.0, 0.0, 0.0];
+        }
+        let parent = scene.insert(rounded);
+        scene.insert(within(parent, rect(20.0, 20.0)));
+        let list = built(&mut scene);
+        let fitted = [50.0, 50.0, 0.0, 0.0];
+        assert_eq!(list.sdf[0].radii, fitted);
+        let clip = &list.clips[batches(&list)[1].clip];
+        assert_eq!(clip.scissor, Aabb::from_xywh(0.0, 0.0, 100.0, 100.0));
+        assert_eq!(list.masks[clip.masks.clone()][0].radii, fitted);
     }
 
     #[test]

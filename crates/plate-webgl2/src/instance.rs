@@ -121,6 +121,30 @@ unsafe impl Instance for SlugInstance {
     ];
 }
 
+/// Part of an image. The batch tells which one.
+#[derive(Clone, Copy, Debug, PartialEq)]
+#[repr(C)]
+pub struct ImageInstance {
+    pub matrix: [f32; 4],
+    pub translate: [f32; 2],
+    pub size: [f32; 2],
+    /// Corners of the part, from 0 to 1.
+    pub uv: [f32; 4],
+    pub opacity: f32,
+    /// One to keep pixels crisp, zero to smooth them.
+    pub pixelated: f32,
+}
+
+// SAFETY: `repr(C)` with only 4-byte number fields.
+unsafe impl Instance for ImageInstance {
+    const ATTRIBUTES: &'static [Attribute] = &[
+        Attribute::Float(4),
+        Attribute::Float(4),
+        Attribute::Float(4),
+        Attribute::Float(2),
+    ];
+}
+
 pub fn matrix_of(transform: &Affine2D) -> [f32; 4] {
     [transform.a, transform.b, transform.c, transform.d]
 }
@@ -264,6 +288,7 @@ mod tests {
         }
         check::<SdfInstance>();
         check::<SlugInstance>();
+        check::<ImageInstance>();
     }
 
     #[test]

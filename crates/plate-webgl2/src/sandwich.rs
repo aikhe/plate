@@ -250,8 +250,17 @@ impl Sandwich {
         let place = |id: NodeId| Some((scene.draw_index(id)?, id));
         let mut middle: Vec<(usize, NodeId)> =
             self.active.iter().copied().filter_map(place).collect();
-        let first = *middle.iter().min()?;
-        let last = *middle.iter().max()?;
+        let mut first = middle.iter().min()?.0;
+        let mut last = middle.iter().max()?.0;
+        // Groups that fade as a whole cannot be split between copies, so they stay in the middle.
+        for id in &self.tops {
+            let group = scene.resolved(*id).and_then(|top| top.group);
+            if let Some(outermost) = scene.groups_from(group).last() {
+                let range = scene.draw_range(outermost.id);
+                first = first.min(range.start);
+                last = last.max(range.end - 1);
+            }
+        }
 
         let active_count = middle.len();
         let (mut below, mut above) = (Vec::new(), Vec::new());
@@ -260,9 +269,9 @@ impl Sandwich {
                 continue;
             }
             let place = place(node.id)?;
-            if place < first {
+            if place.0 < first {
                 below.push(*node);
-            } else if place > last {
+            } else if place.0 > last {
                 above.push(*node);
             } else {
                 middle.push(place);
@@ -387,6 +396,7 @@ mod tests {
             ..SceneNode::new(Shape::Frame {
                 width: 400.0,
                 height: 400.0,
+                radii: [0.0; 4],
                 background: Some(Color::WHITE),
                 clip: true,
                 show_checkerboard: false,
@@ -535,6 +545,33 @@ mod tests {
         // Too many in between to draw them every time.
         session.sandwich.set_active(&[NodeId(10), NodeId(1000)]);
         assert!(session.plan().is_none());
+    }
+
+    #[test]
+    fn faded_groups_stay_in_one_piece() {
+        let mut scene = Scene::new();
+        for i in 0..600 {
+            scene.insert(square(None, i));
+        }
+        let faded = |parent| SceneNode {
+            parent,
+            opacity: 0.5,
+            ..SceneNode::new(Shape::Group)
+        };
+        let outer = scene.insert(faded(None));
+        let inner = scene.insert(faded(Some(outer)));
+        let mut ids = Vec::new();
+        for parent in [inner, outer] {
+            ids.extend((0..10).map(|i| scene.insert(square(Some(parent), i))));
+        }
+        let mut session = Session::new(scene);
+        for active in [ids[5], ids[15], inner] {
+            session.sandwich.set_active(&[active]);
+            let plan = session.plan().unwrap();
+            let [below, above] = plan.surroundings.unwrap();
+            assert_eq!((below.len(), above.len()), (600, 0));
+            assert_eq!(plan.middle.unwrap().len(), 20);
+        }
     }
 
     #[test]

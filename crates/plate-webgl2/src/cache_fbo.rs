@@ -1,11 +1,15 @@
 use plate_math::Aabb;
-use plate_scene::{Camera, Scene};
+use plate_scene::{Camera, Scene, Shape};
 use web_sys::{WebGl2RenderingContext as Gl, WebGlFramebuffer, WebGlRenderbuffer, WebGlTexture};
 
 use crate::gl::RendererError;
 
 /// Visible nodes from which drawing the scene again costs more than keeping a copy of it.
 const DENSE_NODES: usize = 1500;
+
+/// Viewports worth of path pixels from which the same is true. Every pixel walks curves in the
+/// shader, so a few paths on top of each other are slow once they fill the screen.
+const MAX_OVERDRAW: f64 = 2.5;
 
 /// Longest side of a layer holding the whole scene, in device pixels.
 const MAX_WHOLE_SIZE: u32 = 3072;
@@ -132,6 +136,27 @@ impl Frame<'_> {
     pub fn visible_nodes(&self) -> usize {
         self.scene.count_visible(self.camera.visible_world_aabb())
     }
+
+    /// Checks if copying a layer beats drawing the scene again.
+    fn is_costly(&self) -> bool {
+        let pixels = f64::from(self.width) * f64::from(self.height);
+        self.visible_nodes() >= DENSE_NODES || self.path_pixels() >= pixels * MAX_OVERDRAW
+    }
+
+    /// Device pixels the paths on screen cover, counting overlaps every time.
+    fn path_pixels(&self) -> f64 {
+        let view = self.camera.visible_world_aabb();
+        let scale = f64::from(self.camera.pixel_scale());
+        let areas = self.scene.resolved_in(view).filter_map(|resolved| {
+            let node = self.scene.get(resolved.id)?;
+            let is_drawn = matches!(node.shape, Shape::Path(_))
+                && (node.fill.is_some() || node.stroke.is_some())
+                && resolved.opacity > 0.0;
+            let shown = resolved.bounds.intersection(view);
+            is_drawn.then(|| f64::from(shown.width()) * f64::from(shown.height()))
+        });
+        areas.sum::<f64>() * scale * scale
+    }
 }
 
 /// Where a frame's pixels come from.
@@ -145,13 +170,14 @@ pub enum Source {
     Bake(LayerKind, LayerView),
 }
 
-/// Decides when dense scenes are drawn from a layer instead of shape by shape.
+/// Decides when costly scenes are drawn from a layer instead of shape by shape.
 #[derive(Debug)]
 pub struct LayerPlanner {
     /// What each layer holds, by [`LayerKind`].
     views: [Option<LayerView>; 2],
-    /// Scene version the layers belong to, and scale of the last frame.
-    version: u64,
+    /// Scene version the layers belong to. Missing when something outside the scene changed.
+    version: Option<u64>,
+    /// Scale of the last frame.
     scale: f32,
     /// Whether the last frame had a change that a new layer would not have survived.
     was_changing: bool,
@@ -163,7 +189,7 @@ impl Default for LayerPlanner {
     fn default() -> Self {
         Self {
             views: [None; 2],
-            version: 0,
+            version: None,
             scale: 0.0,
             was_changing: false,
             was_live: true,
@@ -178,7 +204,7 @@ impl LayerPlanner {
 
     /// Picks the source of a frame, assuming that layers get filled when asked for.
     pub fn plan(&mut self, frame: &Frame<'_>) -> Source {
-        let (version, scale) = (frame.scene.version(), frame.camera.pixel_scale());
+        let (version, scale) = (Some(frame.scene.version()), frame.camera.pixel_scale());
         let edited = self.version != version;
         if edited {
             self.views = [None; 2];
@@ -191,7 +217,7 @@ impl LayerPlanner {
 
         let source = if let Some(kind) = self.reusable(frame) {
             Source::Layer(kind)
-        } else if keeps_changing || frame.visible_nodes() < DENSE_NODES {
+        } else if keeps_changing || !frame.is_costly() {
             Source::Live
         } else if let Some(view) = LayerView::overview(frame) {
             self.views = [Some(view), None];
@@ -208,10 +234,15 @@ impl LayerPlanner {
     /// Drops layers that belong to another version of the scene. For frames that are drawn without
     /// asking for a plan.
     pub fn expire(&mut self, version: u64) {
-        if self.version != version {
+        if self.version != Some(version) {
             self.views = [None; 2];
             self.was_changing = false;
         }
+    }
+
+    /// Makes the next plan treat the scene as edited, for changes it does not know about.
+    pub fn invalidate(&mut self) {
+        self.version = None;
     }
 
     /// Drops a layer that could not be filled.
@@ -252,7 +283,7 @@ impl LayerPlanner {
     }
 }
 
-/// Offscreen color buffer, with a stencil buffer when the scene has rotated clips.
+/// Offscreen color buffer, with a stencil buffer when the scene has rotated or rounded clips.
 pub struct LayerTarget {
     pub texture: WebGlTexture,
     pub framebuffer: WebGlFramebuffer,
@@ -313,7 +344,17 @@ impl LayerTarget {
     }
 
     pub fn fits(&self, size: [i32; 2], needs_stencil: bool) -> bool {
-        self.size == size && (self.stencil.is_some() || !needs_stencil)
+        self.size == size && self.holds(size, needs_stencil)
+    }
+
+    /// Like [`LayerTarget::fits`], but may be larger.
+    pub fn holds(&self, [width, height]: [i32; 2], needs_stencil: bool) -> bool {
+        let is_large_enough = self.size[0] >= width && self.size[1] >= height;
+        is_large_enough && (self.stencil.is_some() || !needs_stencil)
+    }
+
+    pub fn size(&self) -> [i32; 2] {
+        self.size
     }
 
     pub fn delete(&self, gl: &Gl) {
@@ -326,8 +367,8 @@ impl LayerTarget {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use plate_math::{Affine2D, Color};
-    use plate_scene::{NodeId, SceneNode, Shape};
+    use plate_math::{Affine2D, Color, Vec2};
+    use plate_scene::{NodeId, PathBuilder, SceneNode};
 
     /// Square grid of touching 10x10 squares.
     fn grid(side: u16) -> Scene {
@@ -398,6 +439,74 @@ mod tests {
             session.camera.zoom_at_screen(1.5, 0.0, 0.0);
             assert_eq!(session.plan(), Source::Live);
         }
+    }
+
+    /// A 1000x1000 square as a path.
+    fn big_path() -> SceneNode {
+        let mut builder = PathBuilder::new();
+        builder
+            .move_to(Vec2::ZERO)
+            .line_to(Vec2::new(1000.0, 0.0))
+            .line_to(Vec2::new(1000.0, 1000.0))
+            .line_to(Vec2::new(0.0, 1000.0))
+            .close();
+        SceneNode {
+            fill: Some(Color::BLACK.into()),
+            ..SceneNode::new(Shape::Path(builder.build()))
+        }
+    }
+
+    #[test]
+    fn a_few_screen_filling_paths_are_costly() {
+        let mut session = Session::new(0, 1.0);
+        for _ in 0..2 {
+            session.scene.insert(big_path());
+        }
+        let third = session.scene.insert(SceneNode {
+            transform: Affine2D::translate(0.0, 510.0),
+            ..big_path()
+        });
+        // 2.49 viewports, then exactly 2.5.
+        assert_eq!(session.plan(), Source::Live);
+        let moved = Affine2D::translate(0.0, 500.0);
+        session.scene.set_transform(third, moved);
+        session.planner = LayerPlanner::default();
+        assert_eq!(session.baked(), Some(LayerKind::Overview));
+
+        // Only what is on screen counts, whatever the zoom.
+        session.scene.set_transform(third, Affine2D::identity());
+        for zoom in [4.0, 40.0] {
+            session.camera.zoom = zoom;
+            (session.camera.x, session.camera.y) = (400.0, 400.0);
+            session.planner = LayerPlanner::default();
+            assert_eq!(session.baked(), Some(LayerKind::Detail), "{zoom}");
+            session.camera.pan_screen(-240.0, 240.0);
+            assert_eq!(session.plan(), DETAIL);
+            session.camera.pan_screen(-20.0, 0.0);
+            assert_eq!(session.baked(), Some(LayerKind::Detail));
+        }
+
+        // Invisible and cheap shapes do not count.
+        let edits: [fn(&mut SceneNode); 3] = [
+            |node| node.opacity = 0.0,
+            |node| (node.opacity, node.fill) = (1.0, None),
+            |node| node.shape = Shape::Ellipse { rx: 2e3, ry: 2e3 },
+        ];
+        for edit in edits {
+            assert!(session.scene.update(third, edit));
+            session.planner = LayerPlanner::default();
+            assert_eq!(session.plan(), Source::Live);
+        }
+    }
+
+    #[test]
+    fn changes_outside_the_scene_refill_layers() {
+        let mut session = Session::new(100, 1.0);
+        session.plan();
+        assert_eq!(session.plan(), OVERVIEW);
+        session.planner.invalidate();
+        assert_eq!(session.baked(), Some(LayerKind::Overview));
+        assert_eq!(session.plan(), OVERVIEW);
     }
 
     #[test]

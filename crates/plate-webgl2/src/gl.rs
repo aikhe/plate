@@ -19,6 +19,8 @@ pub enum RendererError {
     Shader(String),
     /// The browser refused to create this kind of object. Usually means the context was lost.
     Resource(&'static str),
+    /// An image cannot be uploaded, with the reason.
+    Image(String),
 }
 
 impl fmt::Display for RendererError {
@@ -27,6 +29,7 @@ impl fmt::Display for RendererError {
             Self::Unsupported => f.write_str("WebGL2 is not available on this canvas"),
             Self::Shader(message) => write!(f, "shader error: {message}"),
             Self::Resource(kind) => write!(f, "could not create a WebGL {kind}"),
+            Self::Image(reason) => write!(f, "could not upload the image: {reason}"),
         }
     }
 }
