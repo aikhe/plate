@@ -1,0 +1,142 @@
+import { beforeAll, describe, expect, test } from 'bun:test';
+import { createPlateEngine } from './engine.js';
+import { PathBuilder } from './path.js';
+import type { PathData } from './types.js';
+
+// Runs the real WASM module on a WebGL2 context that draws nothing, so this needs `build:wasm`.
+
+class FakeWebGl {
+  isLost = false;
+  programCount = 0;
+}
+
+/** Answers every WebGL call with something truthy, unless `FakeWebGl` defines it. */
+const createContext = () => {
+  const state = new FakeWebGl();
+  const context = new Proxy(state, {
+    get: (target, key) => {
+      if (key === 'isContextLost') return () => target.isLost;
+      if (key === 'getParameter') return () => 4096;
+      if (key === 'createProgram') return () => ({ id: ++target.programCount });
+      if (key === 'drawingBufferWidth' || key === 'drawingBufferHeight') return 100;
+      return () => ({});
+    },
+  });
+  return { state, context };
+};
+
+const createCanvas = () => {
+  const { state, context } = createContext();
+  const canvas = Object.assign(new EventTarget(), {
+    width: 0,
+    height: 0,
+    clientWidth: 800,
+    clientHeight: 600,
+    getContext: () => context,
+  });
+  return { canvas: canvas as unknown as HTMLCanvasElement, state };
+};
+
+beforeAll(() => {
+  Object.assign(globalThis, { WebGL2RenderingContext: FakeWebGl });
+});
+
+describe('PlateEngine', () => {
+  test('sizes the canvas in device pixels', async () => {
+    const { canvas } = createCanvas();
+    const engine = await createPlateEngine(canvas, { dpr: 2 });
+    expect([canvas.width, canvas.height]).toEqual([1600, 1200]);
+    engine.resize(300, 200, 1.5);
+    expect([canvas.width, canvas.height]).toEqual([450, 300]);
+    engine.dispose();
+  });
+
+  test('moves the camera', async () => {
+    const engine = await createPlateEngine(createCanvas().canvas, { dpr: 1 });
+    engine.setCamera({ x: 10, y: 20, zoom: 2 });
+    engine.setCamera({ zoom: 4 });
+    expect(engine.getCamera()).toEqual({ x: 10, y: 20, zoom: 4 });
+    expect(engine.screenToWorld(40, 40)).toEqual({ x: 20, y: 30 });
+    engine.zoomAtScreen(2, 40, 40);
+    expect(engine.worldToScreen(20, 30)).toEqual({ x: 40, y: 40 });
+    engine.panScreen(8, 0);
+    expect(engine.worldToScreen(20, 30)).toEqual({ x: 48, y: 40 });
+    engine.dispose();
+  });
+
+  test('builds, queries, and renders a scene', async () => {
+    const engine = await createPlateEngine(createCanvas().canvas, { dpr: 1 });
+    const ring = new PathBuilder().circle(50, 50, 40).circle(50, 50, 20).build('evenodd');
+    engine.batch((batch) =>
+      batch
+        .upsertFrame(2 ** 40, { width: 400, height: 400, background: '#fff', clip: true })
+        .upsertPath(2, { parent: 2 ** 40, path: ring, fill: '#f00' })
+        .upsertEllipse(3, { rx: 10, ry: 10, transform: [1, 0, 0, 1, 600, 100], fill: '#00f' }),
+    );
+    expect(engine.nodeCount()).toBe(3);
+    expect(engine.hitTest(20, 50)).toBe(2);
+    expect(engine.hitTest(50, 50)).toBe(2 ** 40);
+    expect(engine.hitTest(700, 500)).toBeNull();
+    expect(engine.queryRect(0, 0, 800, 600)).toEqual([2 ** 40, 2, 3]);
+
+    expect(engine.render()).toMatchObject({ visibleNodes: 3, sdfInstances: 2, slugInstances: 1 });
+    expect(engine.render().gpuUploads).toBe(0);
+
+    expect(engine.setTransform(3, [1, 0, 0, 1, 700, 500])).toBe(true);
+    expect(engine.setTransform(99, [1, 0, 0, 1, 0, 0])).toBe(false);
+    expect(engine.hitTest(700, 500)).toBe(3);
+    expect(engine.remove(2 ** 40)).toBe(true);
+    expect(engine.nodeCount()).toBe(1);
+    engine.clear();
+    expect(engine.nodeCount()).toBe(0);
+    engine.dispose();
+  });
+
+  test('applies all of a batch or nothing', async () => {
+    const engine = await createPlateEngine(createCanvas().canvas, { dpr: 1 });
+    engine.upsertRect(1, { width: 1, height: 1 });
+    const broken: PathData = {
+      commands: Uint8Array.of(9),
+      coordinates: new Float32Array(),
+      fillRule: 'nonzero',
+    };
+    expect(() => engine.batch((batch) => batch.clear().upsertPath(2, { path: broken }))).toThrow(
+      'unknown path command 9',
+    );
+    expect(() => engine.batch((batch) => batch.clear().remove(-1))).toThrow(RangeError);
+    expect(engine.nodeCount()).toBe(1);
+    engine.dispose();
+  });
+
+  test('recovers from a lost context', async () => {
+    const { canvas, state } = createCanvas();
+    const engine = await createPlateEngine(canvas, { dpr: 1 });
+    engine.upsertRect(1, { width: 10, height: 10, fill: '#000' });
+    engine.render();
+    const { programCount } = state;
+
+    // The app renders nothing in between, so the events have to do all the work.
+    state.isLost = true;
+    const lost = new Event('webglcontextlost', { cancelable: true });
+    canvas.dispatchEvent(lost);
+    expect(lost.defaultPrevented).toBe(true);
+
+    state.isLost = false;
+    canvas.dispatchEvent(new Event('webglcontextrestored'));
+    expect(state.programCount).toBe(programCount * 2);
+    expect(engine.render()).toMatchObject({ drawCalls: 1, gpuUploads: 0 });
+    engine.dispose();
+  });
+
+  test('can be disposed twice, and stops listening', async () => {
+    const { canvas } = createCanvas();
+    const engine = await createPlateEngine(canvas, { dpr: 1 });
+    engine.dispose();
+    engine.dispose();
+    const lost = new Event('webglcontextlost', { cancelable: true });
+    canvas.dispatchEvent(lost);
+    canvas.dispatchEvent(new Event('webglcontextrestored'));
+    expect(lost.defaultPrevented).toBe(false);
+    expect(() => engine.render()).toThrow('disposed');
+  });
+});

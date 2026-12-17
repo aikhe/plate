@@ -1,0 +1,45 @@
+{
+  "name": "plate",
+  "version": "0.1.0",
+  "description": "Fast, resolution-independent 2D vector graphics for the browser, powered by Rust, WebAssembly, and WebGL2",
+  "type": "module",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/aikhe/plate.git",
+    "directory": "packages/sdk"
+  },
+  "keywords": [
+    "webgl2",
+    "webassembly",
+    "vector",
+    "canvas",
+    "svg",
+    "2d"
+  ],
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    },
+    "./wasm/*": "./wasm/*"
+  },
+  "files": [
+    "dist",
+    "wasm/plate_wasm.js",
+    "wasm/plate_wasm.d.ts",
+    "wasm/plate_wasm_bg.wasm",
+    "README.md"
+  ],
+  "sideEffects": false,
+  "scripts": {
+    "build": "tsc -p tsconfig.build.json",
+    "typecheck": "tsc --noEmit",
+    "test": "bun test src"
+  },
+  "devDependencies": {
+    "@types/bun": "^1.3.0",
+    "typescript": "^5.9.3"
+  }
+}

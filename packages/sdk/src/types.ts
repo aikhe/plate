@@ -1,0 +1,242 @@
+/** Positive integer chosen by the caller, up to `Number.MAX_SAFE_INTEGER`. */
+export type NodeId = number;
+
+export interface Vec2 {
+  readonly x: number;
+  readonly y: number;
+}
+
+/**
+ * 2x3 matrix in SVG `matrix(a, b, c, d, tx, ty)` order:
+ *
+ *     x' = a * x + c * y + tx
+ *     y' = b * x + d * y + ty
+ */
+export type Affine2D = readonly [
+  a: number,
+  b: number,
+  c: number,
+  d: number,
+  tx: number,
+  ty: number,
+];
+
+const IDENTITY: Affine2D = [1, 0, 0, 1, 0, 0];
+
+const multiply = (m: Affine2D, n: Affine2D): Affine2D => [
+  m[0] * n[0] + m[2] * n[1],
+  m[1] * n[0] + m[3] * n[1],
+  m[0] * n[2] + m[2] * n[3],
+  m[1] * n[2] + m[3] * n[3],
+  m[0] * n[4] + m[2] * n[5] + m[4],
+  m[1] * n[4] + m[3] * n[5] + m[5],
+];
+
+export const Affine2D = {
+  identity: (): Affine2D => IDENTITY,
+
+  translate: (x: number, y: number): Affine2D => [1, 0, 0, 1, x, y],
+
+  /** Scales evenly when `y` is left out. */
+  scale: (x: number, y = x): Affine2D => [x, 0, 0, y, 0, 0],
+
+  /** Rotates by radians. Positive angles turn clockwise, since Y points down. */
+  rotate(radians: number): Affine2D {
+    const sin = Math.sin(radians);
+    const cos = Math.cos(radians);
+    return [cos, sin, -sin, cos, 0, 0];
+  },
+
+  /** Combines transforms like an SVG `transform` list. The last one applies first. */
+  compose: (...transforms: readonly Affine2D[]): Affine2D =>
+    transforms.reduce(multiply, IDENTITY),
+
+  /** Returns `null` when the matrix collapses space, such as a zero scale. */
+  invert([a, b, c, d, tx, ty]: Affine2D): Affine2D | null {
+    const det = a * d - b * c;
+    if (!Number.isFinite(det) || det === 0) return null;
+    return [
+      d / det,
+      -b / det,
+      -c / det,
+      a / det,
+      (c * ty - d * tx) / det,
+      (b * tx - a * ty) / det,
+    ];
+  },
+
+  apply: ([a, b, c, d, tx, ty]: Affine2D, { x, y }: Vec2): Vec2 => ({
+    x: a * x + c * y + tx,
+    y: b * x + d * y + ty,
+  }),
+};
+
+/** Straight (not premultiplied) red, green, blue, and alpha from 0 to 1. */
+export type Rgba = readonly [r: number, g: number, b: number, a: number];
+
+/** `#rgb`, `#rgba`, `#rrggbb`, `#rrggbbaa`, or an RGBA tuple from 0 to 1. */
+export type Color = string | Rgba;
+
+const HEX_COLOR = /^#(?:[\da-f]{3,4}|[\da-f]{6}|[\da-f]{8})$/i;
+
+/** Normalizes any color to RGBA. Throws on strings that are not hex colors. */
+export function parseColor(color: Color): Rgba {
+  if (typeof color !== 'string') return color;
+  if (!HEX_COLOR.test(color)) {
+    throw new TypeError(`Invalid color "${color}". Use a hex string or [r, g, b, a] from 0 to 1.`);
+  }
+  const isShort = color.length < 6;
+  const channel = (index: number) => {
+    const digits = isShort
+      ? color.charAt(index + 1).repeat(2)
+      : color.slice(index * 2 + 1, index * 2 + 3);
+    return digits === '' ? 1 : Number.parseInt(digits, 16) / 255;
+  };
+  return [channel(0), channel(1), channel(2), channel(3)];
+}
+
+export type FillRule = 'nonzero' | 'evenodd';
+
+export interface SolidPaint {
+  type: 'solid';
+  color: Color;
+}
+
+export interface GradientStop {
+  /** Position along the gradient, from 0 to 1. */
+  offset: number;
+  color: Color;
+}
+
+/**
+ * Gradient coordinates are relative to the shape's bounds, which span 0 to 1, like SVG
+ * `objectBoundingBox`. `transform` applies in that space, like `gradientTransform`.
+ */
+export interface LinearGradientPaint {
+  type: 'linear';
+  start: Vec2;
+  end: Vec2;
+  stops: readonly GradientStop[];
+  transform?: Affine2D;
+}
+
+/** Uses the same coordinates as {@link LinearGradientPaint}. */
+export interface RadialGradientPaint {
+  type: 'radial';
+  center: Vec2;
+  radius: number;
+  /** Where the first stop sits. Defaults to the center. */
+  focal?: Vec2;
+  stops: readonly GradientStop[];
+  transform?: Affine2D;
+}
+
+export type Paint = SolidPaint | LinearGradientPaint | RadialGradientPaint;
+
+export type StrokePosition = 'center' | 'inside' | 'outside';
+export type StrokeJoin = 'miter' | 'round' | 'bevel';
+export type StrokeCap = 'butt' | 'round' | 'square';
+
+export interface Stroke {
+  /** A plain color is a solid paint. */
+  paint: Paint | Color;
+  width: number;
+  /** Defaults to `center`, which open paths always use. */
+  position?: StrokePosition;
+  /** Defaults to `miter`. */
+  join?: StrokeJoin;
+  /** Defaults to `butt`. */
+  cap?: StrokeCap;
+  /** Defaults to 4. */
+  miterLimit?: number;
+}
+
+/** Encoded path. Make one with `PathBuilder` or `parseSvgPath`. */
+export interface PathData {
+  /** One `PathCommand` per byte. */
+  readonly commands: Uint8Array;
+  /** Points of every command, as `x, y` pairs. */
+  readonly coordinates: Float32Array;
+  readonly fillRule: FillRule;
+}
+
+/** Fields every node has. An upsert replaces the whole node, so left out fields reset. */
+export interface NodeOptions {
+  /** The node moves, fades, hides, and clips with its parent. */
+  parent?: NodeId;
+  /** Integer order among siblings, lowest first. Ties keep insertion order. Defaults to 0. */
+  zOrder?: number;
+  /** Local space to parent space. Defaults to the identity. */
+  transform?: Affine2D;
+  /** Defaults to `true`. */
+  visible?: boolean;
+  /** From 0 to 1. Defaults to 1. */
+  opacity?: number;
+  /** A plain color is a solid paint. */
+  fill?: Paint | Color;
+  stroke?: Stroke;
+}
+
+/** Artboard spanning `(0, 0)` to `(width, height)`. */
+export interface FrameOptions extends NodeOptions {
+  width: number;
+  height: number;
+  /** Drawn below `fill`. */
+  background?: Color;
+  /** Hides the parts of descendants outside the frame. Defaults to `false`. */
+  clip?: boolean;
+  /** Shows a transparency checkerboard. Defaults to `false`. */
+  checkerboard?: boolean;
+}
+
+/** Rectangle spanning `(0, 0)` to `(width, height)`. */
+export interface RectOptions extends NodeOptions {
+  width: number;
+  height: number;
+  /** One radius, or top-left, top-right, bottom-right, and bottom-left. Defaults to 0. */
+  cornerRadius?: number | readonly [tl: number, tr: number, br: number, bl: number];
+}
+
+/** Ellipse centered at `(0, 0)`. */
+export interface EllipseOptions extends NodeOptions {
+  rx: number;
+  ry: number;
+}
+
+export interface PathOptions extends NodeOptions {
+  path: PathData;
+}
+
+export interface CameraState {
+  /** World point at the left edge of the viewport. */
+  x: number;
+  /** World point at the top edge of the viewport. */
+  y: number;
+  /** CSS pixels per world unit. */
+  zoom: number;
+}
+
+export interface GridOptions {
+  /** Defaults to `true`. */
+  enabled?: boolean;
+  /** Finest step in world units. Steps too dense to see fade into coarser ones. Defaults to 10. */
+  spacing?: number;
+  /** Draws lines instead of dots. Defaults to `false`. */
+  lines?: boolean;
+}
+
+/** What one frame took to draw. */
+export interface RenderStats {
+  /** Includes the grid and clipping masks. */
+  drawCalls: number;
+  /** Nodes touching the viewport. */
+  visibleNodes: number;
+  /** Rectangles, ellipses, and frames sent to the GPU, including some just off screen. */
+  sdfInstances: number;
+  /** Paths sent to the GPU, including some just off screen. */
+  slugInstances: number;
+  /** Quadratic curves in those paths. */
+  curveCount: number;
+  /** Textures and buffers uploaded. Zero for a still scene. */
+  gpuUploads: number;
+}

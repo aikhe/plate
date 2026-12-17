@@ -1,0 +1,244 @@
+// Mirrors `crates/plate-wasm/src/protocol.rs`, which documents the format.
+
+import {
+  Affine2D,
+  parseColor,
+  type Color,
+  type EllipseOptions,
+  type FrameOptions,
+  type GradientStop,
+  type NodeId,
+  type NodeOptions,
+  type Paint,
+  type PathOptions,
+  type RectOptions,
+  type Stroke,
+} from './types.js';
+
+export const Opcode = {
+  UpsertFrame: 1,
+  UpsertRect: 2,
+  UpsertEllipse: 3,
+  UpsertPath: 4,
+  SetTransform: 5,
+  Remove: 6,
+  Clear: 7,
+} as const;
+
+type Opcode = (typeof Opcode)[keyof typeof Opcode];
+
+export const NodeFlag = {
+  Visible: 1,
+  Clip: 2,
+  Checkerboard: 4,
+  Background: 8,
+  EvenOdd: 16,
+} as const;
+
+const PAINT_KIND = { solid: 0, linear: 1, radial: 2 } as const;
+const STROKE_POSITION = { center: 0, inside: 1, outside: 2 } as const;
+const STROKE_JOIN = { miter: 0, round: 1, bevel: 2 } as const;
+const STROKE_CAP = { butt: 0, round: 1, square: 2 } as const;
+
+const UPSERT_BYTES = 28;
+const MAX_U16 = 0xffff;
+
+/** The two streams `PlateWasmEngine.apply_commands` takes. */
+export interface EncodedBatch {
+  ops: Uint8Array;
+  floats: Float32Array;
+}
+
+/**
+ * Collects scene changes to apply in one WASM call. Get one from `engine.batch`.
+ *
+ * A command that throws leaves the batch as it was.
+ */
+export class BatchBuilder {
+  #ops = new DataView(new ArrayBuffer(1024));
+  #opsLength = 0;
+  #floats = new Float32Array(256);
+  #floatsLength = 0;
+
+  upsertFrame(id: NodeId, options: FrameOptions): this {
+    const { width, height, background, clip, checkerboard } = options;
+    const flags =
+      (clip ? NodeFlag.Clip : 0) |
+      (checkerboard ? NodeFlag.Checkerboard : 0) |
+      (background ? NodeFlag.Background : 0);
+    const color = background ? parseColor(background) : [0, 0, 0, 0];
+    return this.#upsert(Opcode.UpsertFrame, id, options, flags, [width, height, ...color]);
+  }
+
+  upsertRect(id: NodeId, options: RectOptions): this {
+    const { width, height, cornerRadius: r = 0 } = options;
+    const radii = typeof r === 'number' ? [r, r, r, r] : r;
+    return this.#upsert(Opcode.UpsertRect, id, options, 0, [width, height, ...radii]);
+  }
+
+  upsertEllipse(id: NodeId, options: EllipseOptions): this {
+    return this.#upsert(Opcode.UpsertEllipse, id, options, 0, [options.rx, options.ry]);
+  }
+
+  upsertPath(id: NodeId, options: PathOptions): this {
+    const { commands, coordinates, fillRule } = options.path;
+    const flags = fillRule === 'evenodd' ? NodeFlag.EvenOdd : 0;
+    return this.#upsert(Opcode.UpsertPath, id, options, flags, coordinates, commands);
+  }
+
+  /** Moves a node. Does nothing if it does not exist. */
+  setTransform(id: NodeId, transform: Affine2D): this {
+    this.#pushShort(Opcode.SetTransform, id);
+    this.#pushFloats(transform);
+    return this;
+  }
+
+  /** Removes a node and its descendants. Does nothing if it does not exist. */
+  remove(id: NodeId): this {
+    this.#pushShort(Opcode.Remove, id);
+    return this;
+  }
+
+  /** Removes every node, including ones added earlier in the batch. */
+  clear(): this {
+    const at = this.#reserveOps(4);
+    this.#ops.setUint8(at, Opcode.Clear);
+    return this;
+  }
+
+  /** Views of everything so far. Adding more commands may leave them out of date. */
+  encode(): EncodedBatch {
+    return {
+      ops: new Uint8Array(this.#ops.buffer, 0, this.#opsLength),
+      floats: this.#floats.subarray(0, this.#floatsLength),
+    };
+  }
+
+  #pushShort(opcode: Opcode, id: NodeId) {
+    checkId(id);
+    const at = this.#reserveOps(12);
+    this.#ops.setUint8(at, opcode);
+    this.#setId(at + 4, id);
+  }
+
+  #upsert(
+    opcode: Opcode,
+    id: NodeId,
+    options: NodeOptions,
+    shapeFlags: number,
+    geometry: ArrayLike<number>,
+    pathCommands?: Uint8Array,
+  ): this {
+    const {
+      parent,
+      zOrder = 0,
+      transform = Affine2D.identity(),
+      visible = true,
+      opacity = 1,
+    } = options;
+    // Everything that can throw comes before the first write.
+    checkId(id);
+    if (parent !== undefined) checkId(parent);
+    const fill = options.fill === undefined ? [] : encodePaint(options.fill);
+    const stroke = options.stroke ? encodeStroke(options.stroke) : [];
+    if (fill.length > MAX_U16 || stroke.length > MAX_U16) {
+      throw new RangeError('Gradient has too many stops');
+    }
+
+    const at = this.#reserveOps(UPSERT_BYTES);
+    this.#ops.setUint8(at, opcode);
+    this.#ops.setUint8(at + 1, shapeFlags | (visible ? NodeFlag.Visible : 0));
+    this.#ops.setUint16(at + 2, fill.length, true);
+    this.#ops.setUint16(at + 4, stroke.length, true);
+    this.#ops.setInt32(at + 8, zOrder, true);
+    this.#setId(at + 12, id);
+    this.#setId(at + 20, parent ?? 0);
+    if (pathCommands) {
+      const count = this.#reserveOps(4 + Math.ceil(pathCommands.length / 4) * 4);
+      this.#ops.setUint32(count, pathCommands.length, true);
+      new Uint8Array(this.#ops.buffer).set(pathCommands, count + 4);
+    }
+
+    this.#pushFloats(transform);
+    this.#pushFloats([opacity]);
+    this.#pushFloats(geometry);
+    this.#pushFloats(fill);
+    this.#pushFloats(stroke);
+    return this;
+  }
+
+  /** Writes an ID, or 0 for none, as a 64-bit integer. */
+  #setId(at: number, id: number) {
+    this.#ops.setUint32(at, id >>> 0, true);
+    this.#ops.setUint32(at + 4, Math.floor(id / 2 ** 32), true);
+  }
+
+  /** Makes room for zeroed bytes and returns where they start. */
+  #reserveOps(bytes: number): number {
+    const at = this.#opsLength;
+    this.#opsLength += bytes;
+    if (this.#opsLength > this.#ops.byteLength) {
+      const grown = new Uint8Array(Math.max(this.#opsLength, this.#ops.byteLength * 2));
+      grown.set(new Uint8Array(this.#ops.buffer));
+      this.#ops = new DataView(grown.buffer);
+    }
+    return at;
+  }
+
+  #pushFloats(values: ArrayLike<number>) {
+    const at = this.#floatsLength;
+    this.#floatsLength += values.length;
+    if (this.#floatsLength > this.#floats.length) {
+      const grown = new Float32Array(Math.max(this.#floatsLength, this.#floats.length * 2));
+      grown.set(this.#floats);
+      this.#floats = grown;
+    }
+    this.#floats.set(values, at);
+  }
+}
+
+/** Splitting an ID into 32-bit halves would hide a bad one from the WASM layer. */
+function checkId(id: NodeId) {
+  if (!Number.isSafeInteger(id) || id <= 0) {
+    throw new RangeError(`Node IDs must be positive integers, got ${id}`);
+  }
+}
+
+function encodePaint(paint: Paint | Color): number[] {
+  if (typeof paint === 'string' || !('type' in paint)) {
+    return [PAINT_KIND.solid, ...parseColor(paint)];
+  }
+  switch (paint.type) {
+    case 'solid':
+      return [PAINT_KIND.solid, ...parseColor(paint.color)];
+    case 'linear': {
+      const { start, end, stops, transform } = paint;
+      const line = [start.x, start.y, end.x, end.y];
+      return [PAINT_KIND.linear, ...line, ...encodeGradient(stops, transform)];
+    }
+    case 'radial': {
+      const { center, focal = center, radius, stops, transform } = paint;
+      const circle = [center.x, center.y, focal.x, focal.y, radius];
+      return [PAINT_KIND.radial, ...circle, ...encodeGradient(stops, transform)];
+    }
+  }
+}
+
+function encodeGradient(
+  stops: readonly GradientStop[],
+  transform: Affine2D = Affine2D.identity(),
+): number[] {
+  return [...transform, ...stops.flatMap(({ offset, color }) => [offset, ...parseColor(color)])];
+}
+
+function encodeStroke(stroke: Stroke): number[] {
+  const { width, position = 'center', join = 'miter', cap = 'butt', miterLimit = 4 } = stroke;
+  return [
+    width,
+    STROKE_POSITION[position],
+    STROKE_JOIN[join],
+    STROKE_CAP[cap],
+    miterLimit,
+    ...encodePaint(stroke.paint),
+  ];
+}

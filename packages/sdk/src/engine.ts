@@ -1,0 +1,225 @@
+import initWasm, { PlateWasmEngine } from '../wasm/plate_wasm.js';
+import { BatchBuilder } from './protocol.js';
+import {
+  parseColor,
+  type Affine2D,
+  type CameraState,
+  type Color,
+  type EllipseOptions,
+  type FrameOptions,
+  type GridOptions,
+  type NodeId,
+  type PathOptions,
+  type RectOptions,
+  type RenderStats,
+  type Vec2,
+} from './types.js';
+
+export interface PlateEngineOptions {
+  /** Device pixels per CSS pixel. Defaults to `devicePixelRatio`. */
+  dpr?: number;
+  /** Canvas color. Transparent by default. */
+  background?: Color;
+  /** Shows the infinite grid. Off by default. */
+  grid?: GridOptions;
+  /**
+   * Where to load `plate_wasm_bg.wasm` from, if your bundler does not pick it up. Only the first
+   * engine on the page loads it.
+   */
+  wasmUrl?: string | URL;
+}
+
+let wasmReady: Promise<unknown> | undefined;
+
+/** Loads the WASM module once. A failed load can be tried again. */
+function loadWasm(wasmUrl?: string | URL): Promise<unknown> {
+  wasmReady ??= initWasm(wasmUrl && { module_or_path: wasmUrl }).catch((error: unknown) => {
+    wasmReady = undefined;
+    throw error;
+  });
+  return wasmReady;
+}
+
+/** Creates an engine that draws on `canvas`. Rejects when WebGL2 is not available. */
+export async function createPlateEngine(
+  canvas: HTMLCanvasElement,
+  options: PlateEngineOptions = {},
+): Promise<PlateEngine> {
+  await loadWasm(options.wasmUrl);
+  return new PlateEngine(canvas, options);
+}
+
+/**
+ * A scene and a camera bound to one canvas. Create one with {@link createPlateEngine}.
+ *
+ * Nothing draws on its own. Call `render` after making changes. Screen coordinates are CSS pixels
+ * from the top-left corner of the canvas.
+ */
+export class PlateEngine {
+  readonly canvas: HTMLCanvasElement;
+  #wasm: PlateWasmEngine | null;
+
+  /** Needs the WASM module to be loaded, which {@link createPlateEngine} takes care of. */
+  constructor(canvas: HTMLCanvasElement, options: PlateEngineOptions) {
+    const { dpr = globalThis.devicePixelRatio, background, grid } = options;
+    this.canvas = canvas;
+    this.#wasm = new PlateWasmEngine(canvas, dpr);
+    canvas.addEventListener('webglcontextlost', this.#onContextLost);
+    canvas.addEventListener('webglcontextrestored', this.#onContextRestored);
+    if (background) this.setBackground(background);
+    if (grid) this.setGrid(grid);
+  }
+
+  /** Sets the viewport size in CSS pixels. Clears the canvas, so `render` right after. */
+  resize(width: number, height: number, dpr = globalThis.devicePixelRatio): void {
+    this.#engine.resize(width, height, dpr);
+  }
+
+  getCamera(): CameraState {
+    const [x = 0, y = 0, zoom = 1] = this.#engine.get_camera();
+    return { x, y, zoom };
+  }
+
+  /** Changes the given fields and keeps the rest. */
+  setCamera(camera: Partial<CameraState>): void {
+    const { x, y, zoom } = { ...this.getCamera(), ...camera };
+    this.#engine.set_camera(x, y, zoom);
+  }
+
+  /** Drags the canvas, so content follows the pointer. */
+  panScreen(dx: number, dy: number): void {
+    this.#engine.pan_screen(dx, dy);
+  }
+
+  /** Multiplies the zoom, keeping the point under `(screenX, screenY)` in place. */
+  zoomAtScreen(factor: number, screenX: number, screenY: number): void {
+    this.#engine.zoom_at_screen(factor, screenX, screenY);
+  }
+
+  /** Shows every visible node with `padding` CSS pixels around them. */
+  fitScene(padding = 40): void {
+    this.#engine.fit_scene(padding);
+  }
+
+  screenToWorld(screenX: number, screenY: number): Vec2 {
+    const [x = 0, y = 0] = this.#engine.screen_to_world(screenX, screenY);
+    return { x, y };
+  }
+
+  worldToScreen(worldX: number, worldY: number): Vec2 {
+    const [x = 0, y = 0] = this.#engine.world_to_screen(worldX, worldY);
+    return { x, y };
+  }
+
+  setBackground(color: Color): void {
+    this.#engine.set_background(...parseColor(color));
+  }
+
+  setGrid({ enabled = true, spacing = 10, lines = false }: GridOptions): void {
+    this.#engine.set_grid(enabled, spacing);
+    this.#engine.set_grid_lines(lines);
+  }
+
+  /** Adds or replaces a frame. */
+  upsertFrame(id: NodeId, options: FrameOptions): void {
+    this.batch((batch) => batch.upsertFrame(id, options));
+  }
+
+  /** Adds or replaces a rectangle. */
+  upsertRect(id: NodeId, options: RectOptions): void {
+    this.batch((batch) => batch.upsertRect(id, options));
+  }
+
+  /** Adds or replaces an ellipse. */
+  upsertEllipse(id: NodeId, options: EllipseOptions): void {
+    this.batch((batch) => batch.upsertEllipse(id, options));
+  }
+
+  /** Adds or replaces a path. */
+  upsertPath(id: NodeId, options: PathOptions): void {
+    this.batch((batch) => batch.upsertPath(id, options));
+  }
+
+  /** Moves a node. Returns whether anything changed. */
+  setTransform(id: NodeId, transform: Affine2D): boolean {
+    return this.#engine.set_node_transform(id, [...transform]);
+  }
+
+  /** Removes a node and its descendants. Returns whether it existed. */
+  remove(id: NodeId): boolean {
+    return this.#engine.remove_node(id);
+  }
+
+  /** Removes every node. */
+  clear(): void {
+    this.#engine.clear();
+  }
+
+  /**
+   * Applies many changes in one WASM call, which is much faster than one call per node. Changes
+   * nothing if `build` throws or a command is invalid.
+   */
+  batch(build: (batch: BatchBuilder) => void): void {
+    const batch = new BatchBuilder();
+    build(batch);
+    const { ops, floats } = batch.encode();
+    this.#engine.apply_commands(ops, floats);
+  }
+
+  /** Topmost node under a point, or `null`. */
+  hitTest(screenX: number, screenY: number): NodeId | null {
+    return this.#engine.hit_test(screenX, screenY) || null;
+  }
+
+  /** Visible nodes touching a world-space rectangle, in draw order. */
+  queryRect(minX: number, minY: number, maxX: number, maxY: number): NodeId[] {
+    return Array.from(this.#engine.query_rect(minX, minY, maxX, maxY));
+  }
+
+  nodeCount(): number {
+    return this.#engine.node_count();
+  }
+
+  /** Draws a frame. */
+  render(): RenderStats {
+    const [
+      drawCalls = 0,
+      visibleNodes = 0,
+      sdfInstances = 0,
+      slugInstances = 0,
+      curveCount = 0,
+      gpuUploads = 0,
+    ] = this.#engine.render();
+    return { drawCalls, visibleNodes, sdfInstances, slugInstances, curveCount, gpuUploads };
+  }
+
+  /** Frees the scene and every GPU resource. Other methods throw afterwards. */
+  dispose(): void {
+    const wasm = this.#wasm;
+    if (!wasm) return;
+    this.#wasm = null;
+    this.canvas.removeEventListener('webglcontextlost', this.#onContextLost);
+    this.canvas.removeEventListener('webglcontextrestored', this.#onContextRestored);
+    // Consumes the Rust engine, so it must never run twice.
+    wasm.dispose();
+  }
+
+  get #engine(): PlateWasmEngine {
+    if (!this.#wasm) throw new Error('This PlateEngine has been disposed');
+    return this.#wasm;
+  }
+
+  /**
+   * Browsers only restore a lost context if the event is canceled. Rendering without a context
+   * makes the renderer drop its dead GPU resources, or it would reuse them once restored.
+   */
+  #onContextLost = (event: Event) => {
+    event.preventDefault();
+    this.render();
+  };
+
+  /** Uploads everything to the new context. */
+  #onContextRestored = () => {
+    this.render();
+  };
+}

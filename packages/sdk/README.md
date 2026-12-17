@@ -1,0 +1,108 @@
+# Plate
+
+Fast, resolution-independent 2D vector graphics for the browser. A retained scene graph in Rust, drawn with WebGL2. No runtime dependencies.
+
+```ts
+import { Affine2D, createPlateEngine, parseSvgPath } from 'plate';
+
+const engine = await createPlateEngine(document.querySelector('canvas')!, {
+  background: '#fff',
+  grid: { spacing: 20 },
+});
+
+engine.upsertRect(1, {
+  width: 200,
+  height: 120,
+  cornerRadius: [40, 8, 40, 8],
+  fill: '#0af',
+  stroke: { paint: '#000', width: 4, position: 'inside' },
+});
+
+engine.upsertPath(2, {
+  path: parseSvgPath('M0 0H60V60H0Z M20 20H40V40H20Z', 'evenodd'),
+  transform: Affine2D.compose(Affine2D.translate(260, 30), Affine2D.rotate(0.3)),
+  fill: {
+    type: 'linear',
+    start: { x: 0, y: 0 },
+    end: { x: 1, y: 1 },
+    stops: [
+      { offset: 0, color: '#f60' },
+      { offset: 1, color: '#f06' },
+    ],
+  },
+});
+
+engine.fitScene();
+engine.render();
+```
+
+Nothing draws on its own. Call `render` after making changes, and `dispose` when you are done.
+
+## Nodes
+
+You choose the IDs: any positive integer. An upsert adds a node, or replaces it completely.
+
+| Method          | Origin   | Notes                                                                  |
+| --------------- | -------- | ---------------------------------------------------------------------- |
+| `upsertFrame`   | top left | Can clip its children and show a checkerboard                          |
+| `upsertRect`    | top left | One corner radius, or four                                             |
+| `upsertEllipse` | center   |                                                                        |
+| `upsertPath`    | local    | From `PathBuilder` or `parseSvgPath`, with `nonzero` or `evenodd` fill |
+
+Every node takes a `parent`, `zOrder`, `transform`, `visible`, `opacity`, `fill`, and `stroke`. Colors are hex strings or `[r, g, b, a]` from 0 to 1.
+
+## Many changes at once
+
+`batch` sends everything in one WASM call. It applies all of it, or nothing if something is invalid.
+
+```ts
+engine.batch((batch) => {
+  batch.clear();
+  for (const [index, { x, y }] of points.entries()) {
+    batch.upsertEllipse(index + 1, {
+      rx: 4,
+      ry: 4,
+      transform: Affine2D.translate(x, y),
+      fill: '#000',
+    });
+  }
+});
+```
+
+## Camera and input
+
+Screen coordinates are CSS pixels from the top left of the canvas.
+
+```ts
+canvas.addEventListener('wheel', (event) => {
+  event.preventDefault();
+  engine.zoomAtScreen(Math.exp(-event.deltaY / 500), event.offsetX, event.offsetY);
+  engine.render();
+});
+
+canvas.addEventListener('click', (event) => {
+  const id = engine.hitTest(event.offsetX, event.offsetY); // number or null
+});
+
+window.addEventListener('resize', () => {
+  engine.resize(canvas.clientWidth, canvas.clientHeight);
+  engine.render();
+});
+```
+
+A lost WebGL context restores itself and redraws.
+
+## Loading the WASM file
+
+Vite and other bundlers that understand `new URL(..., import.meta.url)` need no setup for production builds. Vite's dev server has to leave the package alone:
+
+```ts
+// vite.config.ts
+export default { optimizeDeps: { exclude: ['plate'] } };
+```
+
+Anywhere else, host `plate/wasm/plate_wasm_bg.wasm` yourself and pass its address as `wasmUrl`.
+
+## License
+
+MIT
