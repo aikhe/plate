@@ -307,7 +307,9 @@ pub fn decode_path(commands: &[u8], coordinates: &[f32], flags: u8) -> Result<Sh
         return Err(InputError::PathCoordinates);
     }
     let mut points = coordinates
-        .chunks_exact(2)
+        .as_chunks::<2>()
+        .0
+        .iter()
         .map(|point| Vec2::new(point[0], point[1]));
     let mut next = || points.next().ok_or(InputError::PathCoordinates);
 

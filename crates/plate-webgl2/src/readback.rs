@@ -68,7 +68,7 @@ pub fn flatten(pixels: &mut [u8], background: Color) {
         color => color,
     };
     let below = background.premultiplied();
-    for pixel in pixels.chunks_exact_mut(4) {
+    for pixel in pixels.as_chunks_mut::<4>().0 {
         match pixel[3] {
             255 => {}
             0 => pixel.copy_from_slice(&empty),
@@ -126,7 +126,12 @@ mod tests {
         let bottom_up: Vec<u8> = [3, 4, 1, 2].into_iter().flat_map(|id| [id; 4]).collect();
         let mut pixels = whole.blank().unwrap();
         whole.place(&mut pixels, part, &bottom_up);
-        let ids: Vec<u8> = pixels.chunks_exact(4).map(|pixel| pixel[0]).collect();
+        let ids: Vec<u8> = pixels
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|pixel| pixel[0])
+            .collect();
         assert_eq!(ids, [0, 0, 0, 1, 2, 0, 3, 4, 0]);
     }
 
