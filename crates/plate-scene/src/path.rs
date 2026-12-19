@@ -1,4 +1,4 @@
-use plate_math::{winding_number, Aabb, CubicBezier, QuadBezier, Vec2};
+use plate_math::{winding_number, Aabb, Affine2D, CubicBezier, QuadBezier, Vec2};
 
 use crate::{FillRule, Stroke};
 
@@ -165,6 +165,39 @@ impl PathData {
                 stroke.covers(distance * sign)
             } else {
                 distance <= stroke.width * 0.5
+            }
+        })
+    }
+
+    /// Checks if a local point is within `tolerance` of the middle of the stroke, measured after
+    /// `transform`.
+    pub(crate) fn is_near_stroke(
+        &self,
+        stroke: &Stroke,
+        point: Vec2,
+        transform: &Affine2D,
+        tolerance: f32,
+    ) -> bool {
+        let sign = if self.contains(point) { -1.0 } else { 1.0 };
+        let middle = stroke.middle() * transform.mean_scale();
+        let reach = tolerance + middle.abs();
+        let target = transform.transform_point(point);
+        self.contours(self.hit_tolerance()).iter().any(|contour| {
+            let distance = contour
+                .curves
+                .iter()
+                .map(|curve| {
+                    let [p0, p1, p2] =
+                        [curve.p0, curve.p1, curve.p2].map(|p| transform.transform_point(p));
+                    QuadBezier::new(p0, p1, p2)
+                })
+                .filter(|curve| curve.bounds().expand(reach).contains_point(target))
+                .map(|curve| curve.distance(target))
+                .fold(f32::INFINITY, f32::min);
+            if contour.closed {
+                (distance * sign - middle).abs() <= tolerance
+            } else {
+                distance <= tolerance
             }
         })
     }

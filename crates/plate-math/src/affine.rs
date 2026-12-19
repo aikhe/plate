@@ -71,6 +71,16 @@ impl Affine2D {
         })
     }
 
+    /// Lengths of the unit X and Y vectors once transformed.
+    pub fn axis_scales(&self) -> Vec2 {
+        Vec2::new(self.a.hypot(self.b), self.c.hypot(self.d))
+    }
+
+    /// How much lengths grow on average: the square root of how much areas do.
+    pub fn mean_scale(&self) -> f32 {
+        (self.a * self.d - self.b * self.c).abs().sqrt()
+    }
+
     pub fn transform_point(&self, p: Vec2) -> Vec2 {
         Vec2::new(
             self.a * p.x + self.c * p.y + self.tx,
@@ -135,6 +145,13 @@ mod tests {
         let back = m.inverse().unwrap().transform_point(m.transform_point(p));
         assert!(back.distance(p) < 1e-4);
         assert!(Affine2D::scale(0.0, 1.0).inverse().is_none());
+    }
+
+    #[test]
+    fn scales_ignore_rotation_and_mirroring() {
+        let m = Affine2D::rotate(0.7) * Affine2D::scale(-2.0, 8.0);
+        assert!(m.axis_scales().distance(Vec2::new(2.0, 8.0)) < 1e-5);
+        assert!((m.mean_scale() - 4.0).abs() < 1e-5);
     }
 
     #[test]

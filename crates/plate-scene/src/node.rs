@@ -105,4 +105,38 @@ impl SceneNode {
         let solid = self.fill.is_some() || matches!(self.shape, Shape::Frame { .. });
         solid && distance <= 0.0 || stroke.is_some_and(|stroke| stroke.covers(distance))
     }
+
+    /// Checks if a local point is within `tolerance` world units of the middle of the stroke, which
+    /// makes thin strokes easy to pick. Never true without a stroke. Skewed rectangles and ellipses,
+    /// and rounded corners stretched unevenly, are approximated.
+    pub fn is_near_stroke(&self, point: Vec2, world: &Affine2D, tolerance: f32) -> bool {
+        let Some(stroke) = self.stroke.as_ref().filter(|stroke| stroke.width > 0.0) else {
+            return false;
+        };
+        // Distances are measured at world scale. Without skew, stretching the shape along its own
+        // axes gives the same ones as transforming it.
+        let scale = world.axis_scales();
+        let mean_scale = world.mean_scale();
+        let stretched = Vec2::new(point.x * scale.x, point.y * scale.y);
+        let distance = match &self.shape {
+            Shape::Path(path) => return path.is_near_stroke(stroke, point, world, tolerance),
+            Shape::Rect {
+                width,
+                height,
+                radii,
+            }
+            | Shape::Frame {
+                width,
+                height,
+                radii,
+                ..
+            } => {
+                let radii = radii.map(|radius| radius * mean_scale);
+                sdf::rounded_rect(stretched, width * scale.x, height * scale.y, radii)
+            }
+            Shape::Ellipse { rx, ry } => sdf::ellipse(stretched, rx * scale.x, ry * scale.y),
+            Shape::Image { .. } | Shape::Group => return false,
+        };
+        (distance - stroke.middle() * mean_scale).abs() <= tolerance
+    }
 }

@@ -113,6 +113,15 @@ impl Stroke {
             && self.miter_limit == other.miter_limit
     }
 
+    /// Signed distance from a closed outline to the middle of the stroke. Negative is inside.
+    pub fn middle(&self) -> f32 {
+        match self.position {
+            StrokePosition::Center => 0.0,
+            StrokePosition::Inside => -self.width * 0.5,
+            StrokePosition::Outside => self.width * 0.5,
+        }
+    }
+
     /// Checks if the stroke covers a point at a signed distance from a closed outline.
     /// Negative distances are inside.
     pub fn covers(&self, signed_distance: f32) -> bool {

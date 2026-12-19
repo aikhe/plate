@@ -502,15 +502,39 @@ impl Scene {
     /// skipped, except frames and images, which always count as solid. Groups are never hit, and
     /// images only while their opacity is above zero.
     pub fn hit_test(&self, world_point: Vec2) -> Option<NodeId> {
-        self.resolved_in(Aabb::from_points([world_point]))
+        self.hits(world_point, 0.0).next()
+    }
+
+    /// Like [`Scene::hit_test`], but strokes are hit up to `tolerance_world` away from their middle
+    /// if they are thinner than that. Fills stay exact, and so do clips.
+    pub fn hit_test_with_tolerance(
+        &self,
+        world_point: Vec2,
+        tolerance_world: f32,
+    ) -> Option<NodeId> {
+        self.hits(world_point, tolerance_world).next()
+    }
+
+    /// Every node that [`Scene::hit_test_with_tolerance`] could return, topmost first.
+    pub fn hit_test_all(&self, world_point: Vec2, tolerance_world: f32) -> Vec<NodeId> {
+        self.hits(world_point, tolerance_world).collect()
+    }
+
+    /// Nodes hit at a world point, topmost first. Negative tolerances and NaN count as zero.
+    fn hits(&self, world_point: Vec2, tolerance: f32) -> impl Iterator<Item = NodeId> + '_ {
+        let tolerance = tolerance.max(0.0);
+        self.resolved_in(Aabb::from_points([world_point]).expand(tolerance))
             .rev()
-            .find(|resolved| {
+            .filter(move |resolved| {
                 let node = &self.entries[&resolved.id].node;
                 let is_faded_image =
                     matches!(node.shape, Shape::Image { .. }) && resolved.opacity <= 0.0;
                 !is_faded_image
                     && resolved.world.inverse().is_some_and(|inverse| {
-                        node.contains_local(inverse.transform_point(world_point))
+                        let point = inverse.transform_point(world_point);
+                        node.contains_local(point)
+                            || tolerance > 0.0
+                                && node.is_near_stroke(point, &resolved.world, tolerance)
                     })
                     && self.inside_clips(resolved, world_point)
             })
@@ -1200,6 +1224,207 @@ mod tests {
             node.shape = Shape::Path(nested_squares(FillRule::NonZero));
         });
         assert_eq!(scene.hit_test(v(15.0, 15.0)), Some(path));
+    }
+
+    fn stroked(shape: Shape, width: f32, position: StrokePosition) -> SceneNode {
+        SceneNode {
+            stroke: Some(Stroke {
+                position,
+                ..Stroke::new(Color::BLACK, width)
+            }),
+            ..SceneNode::new(shape)
+        }
+    }
+
+    /// Open path along the X axis.
+    fn line(length: f32) -> Shape {
+        let mut builder = PathBuilder::new();
+        builder.move_to(v(0.0, 0.0)).line_to(v(length, 0.0));
+        Shape::Path(builder.build())
+    }
+
+    #[test]
+    fn all_hits_come_topmost_first() {
+        let mut scene = Scene::new();
+        let top = scene.insert(SceneNode {
+            z_order: 5,
+            ..rect_at(0.0, 0.0, 20.0, 20.0)
+        });
+        let artboard = scene.insert(frame(100.0, 100.0, false));
+        let group = scene.insert(SceneNode {
+            parent: Some(artboard),
+            ..SceneNode::new(Shape::Group)
+        });
+        let within = |parent, node| SceneNode {
+            parent: Some(parent),
+            ..node
+        };
+        let inner = scene.insert(within(group, SceneNode::new(Shape::Group)));
+        let deep = scene.insert(within(inner, rect_at(0.0, 0.0, 10.0, 10.0)));
+        let picture = scene.insert(within(group, image(10.0, 10.0)));
+        let hidden = scene.insert(SceneNode {
+            visible: false,
+            ..within(artboard, rect_at(0.0, 0.0, 10.0, 10.0))
+        });
+        let unpainted = SceneNode {
+            fill: None,
+            ..rect_at(0.0, 0.0, 10.0, 10.0)
+        };
+        scene.insert(within(artboard, unpainted));
+
+        for tolerance in [0.0, 3.0] {
+            assert_eq!(
+                scene.hit_test_all(v(5.0, 5.0), tolerance),
+                [top, picture, deep, artboard]
+            );
+            assert_eq!(
+                scene.hit_test_all(v(15.0, 15.0), tolerance),
+                [top, artboard]
+            );
+            assert!(scene.hit_test_all(v(500.0, 5.0), tolerance).is_empty());
+        }
+        scene.update(hidden, |node| node.visible = true);
+        assert_eq!(scene.hit_test_all(v(5.0, 5.0), 0.0)[1], hidden);
+        scene.update(group, |node| node.visible = false);
+        assert_eq!(
+            scene.hit_test_all(v(5.0, 5.0), 0.0),
+            [top, hidden, artboard]
+        );
+    }
+
+    #[test]
+    fn tolerance_stops_at_clipping_frames() {
+        let mut scene = Scene::new();
+        let parent = scene.insert(SceneNode::new(Shape::Frame {
+            width: 100.0,
+            height: 100.0,
+            radii: [40.0, 0.0, 0.0, 0.0],
+            background: None,
+            clip: true,
+            show_checkerboard: false,
+        }));
+        let child = |node| SceneNode {
+            parent: Some(parent),
+            ..node
+        };
+        let edge = scene.insert(child(stroked(line(100.0), 1.0, StrokePosition::Center)));
+        let outside = scene.insert(child(SceneNode {
+            transform: Affine2D::translate(0.0, 103.0),
+            ..stroked(line(100.0), 1.0, StrokePosition::Center)
+        }));
+        assert_eq!(scene.hit_test_all(v(70.0, 3.0), 4.0), [edge, parent]);
+        // Above the frame, and in its rounded corner.
+        assert!(scene.hit_test_all(v(70.0, -1.0), 4.0).is_empty());
+        assert!(scene.hit_test_all(v(3.0, 3.0), 4.0).is_empty());
+        // Nothing to see there, however close it is.
+        assert_eq!(scene.hit_test_all(v(70.0, 99.5), 4.0), [parent]);
+        scene.update(parent, |node| node.shape = frame(100.0, 100.0, false).shape);
+        assert_eq!(scene.hit_test_all(v(70.0, 99.5), 4.0), [outside, parent]);
+    }
+
+    #[test]
+    fn tolerance_widens_thin_strokes() {
+        let square = Shape::Rect {
+            width: 50.0,
+            height: 50.0,
+            radii: [0.0; 4],
+        };
+        let mut outline = PathBuilder::new();
+        outline
+            .move_to(v(0.0, 0.0))
+            .line_to(v(50.0, 0.0))
+            .line_to(v(50.0, 50.0))
+            .line_to(v(0.0, 50.0))
+            .close();
+        let outline = Shape::Path(outline.build());
+        // Hits along the left edge with a tolerance of 4, as the first and last X.
+        for (width, position, first, last) in [
+            (1.0, StrokePosition::Center, -4.0, 4.0),
+            (2.0, StrokePosition::Inside, -3.0, 5.0),
+            (2.0, StrokePosition::Outside, -5.0, 3.0),
+            // Already wide enough.
+            (20.0, StrokePosition::Center, -10.0, 10.0),
+            (20.0, StrokePosition::Inside, 0.0, 20.0),
+        ] {
+            for shape in [&square, &outline] {
+                let mut scene = Scene::new();
+                let id = scene.insert(stroked(shape.clone(), width, position));
+                let hit = |x| scene.hit_test_with_tolerance(v(x, 25.0), 4.0);
+                let context = format!("{width} {position:?} {shape:?}");
+                assert_eq!(hit(first + 0.1), Some(id), "{context}");
+                assert_eq!(hit(last - 0.1), Some(id), "{context}");
+                assert_eq!(hit(first - 0.1), None, "{context}");
+                assert_eq!(hit(last + 0.1), None, "{context}");
+            }
+        }
+    }
+
+    #[test]
+    fn tolerance_only_applies_to_strokes() {
+        let mut scene = Scene::new();
+        let id = scene.insert(rect_at(0.0, 0.0, 10.0, 10.0));
+        let hit = |scene: &Scene, x, tolerance| {
+            scene.hit_test_with_tolerance(v(x, 5.0), tolerance) == Some(id)
+        };
+        assert!(hit(&scene, 9.0, 5.0));
+        assert!(!hit(&scene, 12.0, 5.0));
+        scene.update(id, |node| {
+            node.stroke = Some(Stroke::new(Color::BLACK, 1.0))
+        });
+        assert!(hit(&scene, 12.0, 5.0));
+        for tolerance in [0.0, -5.0, f32::NAN] {
+            assert!(!hit(&scene, 12.0, tolerance));
+        }
+        scene.update(id, |node| (node.fill, node.stroke) = (None, None));
+        assert!(!hit(&scene, 5.0, 50.0));
+
+        // Neither painted, nor painted with an invisible stroke.
+        scene.update(id, |node| node.shape = line(10.0));
+        assert!(!hit(&scene, 5.0, 50.0));
+        scene.update(id, |node| {
+            node.stroke = Some(Stroke::new(Color::BLACK, 0.0))
+        });
+        assert!(!hit(&scene, 5.0, 50.0));
+    }
+
+    #[test]
+    fn tolerance_is_measured_in_world_units() {
+        let ellipse = Shape::Ellipse { rx: 5.0, ry: 5.0 };
+        let turned = Affine2D::rotate(FRAC_PI_4);
+        for (shape, transform, hit, miss) in [
+            (
+                line(10.0),
+                Affine2D::scale(0.01, 0.01),
+                v(0.05, 2.9),
+                v(0.05, 3.1),
+            ),
+            (
+                line(10.0),
+                Affine2D::scale(50.0, 50.0),
+                v(250.0, -2.9),
+                v(250.0, -3.1),
+            ),
+            (
+                line(10.0),
+                turned * Affine2D::scale(100.0, 0.1),
+                v(300.0, 304.1),
+                v(300.0, 304.4),
+            ),
+            (
+                ellipse,
+                Affine2D::scale(20.0, 1.0),
+                v(0.0, 7.9),
+                v(0.0, 8.1),
+            ),
+        ] {
+            let mut scene = Scene::new();
+            let id = scene.insert(SceneNode {
+                transform,
+                ..stroked(shape, 0.01, StrokePosition::Center)
+            });
+            assert_eq!(scene.hit_test_with_tolerance(hit, 3.0), Some(id));
+            assert_eq!(scene.hit_test_with_tolerance(miss, 3.0), None);
+        }
     }
 
     #[test]
