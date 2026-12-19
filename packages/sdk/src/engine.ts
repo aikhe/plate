@@ -14,13 +14,15 @@ import {
   type ImageSource,
   type NodeId,
   type PathOptions,
+  type PlateCanvas,
+  type ReadPixelsOptions,
   type RectOptions,
   type RenderStats,
   type Vec2,
 } from './types.js';
 
 export interface PlateEngineOptions {
-  /** Device pixels per CSS pixel. Defaults to `devicePixelRatio`. */
+  /** Device pixels per CSS pixel. Defaults to `devicePixelRatio`, or 1 for an `OffscreenCanvas`. */
   dpr?: number;
   /** Canvas color. Transparent by default. */
   background?: Color;
@@ -32,6 +34,10 @@ export interface PlateEngineOptions {
    */
   wasmUrl?: string | URL;
 }
+
+/** Offscreen canvases are sized in device pixels, and workers have no `devicePixelRatio`. */
+const defaultDpr = (canvas: PlateCanvas) =>
+  'clientWidth' in canvas ? globalThis.devicePixelRatio : 1;
 
 let wasmReady: Promise<unknown> | undefined;
 
@@ -46,7 +52,7 @@ function loadWasm(wasmUrl?: string | URL): Promise<unknown> {
 
 /** Creates an engine that draws on `canvas`. Rejects when WebGL2 is not available. */
 export async function createPlateEngine(
-  canvas: HTMLCanvasElement,
+  canvas: PlateCanvas,
   options: PlateEngineOptions = {},
 ): Promise<PlateEngine> {
   await loadWasm(options.wasmUrl);
@@ -60,24 +66,24 @@ export async function createPlateEngine(
  * from the top-left corner of the canvas.
  */
 export class PlateEngine {
-  readonly canvas: HTMLCanvasElement;
+  readonly canvas: PlateCanvas;
   #wasm: PlateWasmEngine | null;
   /** What was uploaded, to do it again after the GPU context was lost. */
   #images = new Map<ImageId, ImageSource>();
 
   /** Needs the WASM module to be loaded, which {@link createPlateEngine} takes care of. */
-  constructor(canvas: HTMLCanvasElement, options: PlateEngineOptions) {
-    const { dpr = globalThis.devicePixelRatio, background, grid } = options;
+  constructor(canvas: PlateCanvas, options: PlateEngineOptions) {
+    const { dpr = defaultDpr(canvas), background, grid } = options;
     this.canvas = canvas;
     this.#wasm = new PlateWasmEngine(canvas, dpr);
-    canvas.addEventListener('webglcontextlost', this.#onContextLost);
-    canvas.addEventListener('webglcontextrestored', this.#onContextRestored);
+    this.#events.addEventListener('webglcontextlost', this.#onContextLost);
+    this.#events.addEventListener('webglcontextrestored', this.#onContextRestored);
     if (background) this.setBackground(background);
     if (grid) this.setGrid(grid);
   }
 
   /** Sets the viewport size in CSS pixels. Clears the canvas, so `render` right after. */
-  resize(width: number, height: number, dpr = globalThis.devicePixelRatio): void {
+  resize(width: number, height: number, dpr = defaultDpr(this.canvas)): void {
     this.#engine.resize(width, height, dpr);
   }
 
@@ -221,9 +227,17 @@ export class PlateEngine {
     this.#engine.apply_commands(ops, floats);
   }
 
-  /** Topmost node under a point, or `null`. */
-  hitTest(screenX: number, screenY: number): NodeId | null {
-    return this.#engine.hit_test(screenX, screenY) || null;
+  /**
+   * Topmost node under a point, or `null`. Thin strokes are easier to hit with a `tolerance`: how
+   * many CSS pixels from the middle of a stroke still count. Fills always have to be hit exactly.
+   */
+  hitTest(screenX: number, screenY: number, tolerance = 0): NodeId | null {
+    return this.#engine.hit_test(screenX, screenY, tolerance) || null;
+  }
+
+  /** All nodes under a point, topmost first. Takes the same `tolerance` as `hitTest`. */
+  hitTestAll(screenX: number, screenY: number, tolerance = 0): NodeId[] {
+    return Array.from(this.#engine.hit_test_all(screenX, screenY, tolerance));
   }
 
   /** Visible nodes touching a world-space rectangle, in draw order. */
@@ -248,14 +262,31 @@ export class PlateEngine {
     return { drawCalls, visibleNodes, sdfInstances, slugInstances, curveCount, gpuUploads };
   }
 
+  /**
+   * Draws a frame, and returns part of it the way `getImageData` does: straight RGBA bytes, rows from
+   * top to bottom. Takes whole device pixels from the top left, so multiply CSS pixels by the `dpr`.
+   * Pixels outside of the canvas are transparent. Waits for the GPU, so avoid it in every frame.
+   */
+  readPixels(
+    x: number,
+    y: number,
+    width: number,
+    height: number,
+    { background = [0, 0, 0, 0] }: ReadPixelsOptions = {},
+  ): Uint8ClampedArray<ArrayBuffer> {
+    const color = parseColor(background);
+    // Never shared memory, since the bindings return a copy.
+    return this.#engine.read_pixels(x, y, width, height, ...color) as Uint8ClampedArray<ArrayBuffer>;
+  }
+
   /** Frees the scene and every GPU resource. Other methods throw afterwards. */
   dispose(): void {
     const wasm = this.#wasm;
     if (!wasm) return;
     this.#wasm = null;
     this.#images.clear();
-    this.canvas.removeEventListener('webglcontextlost', this.#onContextLost);
-    this.canvas.removeEventListener('webglcontextrestored', this.#onContextRestored);
+    this.#events.removeEventListener('webglcontextlost', this.#onContextLost);
+    this.#events.removeEventListener('webglcontextrestored', this.#onContextRestored);
     // Consumes the Rust engine, so it must never run twice.
     wasm.dispose();
   }
@@ -263,6 +294,11 @@ export class PlateEngine {
   get #engine(): PlateWasmEngine {
     if (!this.#wasm) throw new Error('This PlateEngine has been disposed');
     return this.#wasm;
+  }
+
+  /** Both kinds of canvas send the same WebGL events, but their types do not agree on it. */
+  get #events(): EventTarget {
+    return this.canvas;
   }
 
   #upload(imageId: ImageId, source: ImageSource) {

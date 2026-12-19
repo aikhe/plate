@@ -252,6 +252,14 @@ export type ImageSource =
   | OffscreenCanvas
   | RawImage;
 
+/** Where an engine can draw. */
+export type PlateCanvas = HTMLCanvasElement | OffscreenCanvas;
+
+export interface ReadPixelsOptions {
+  /** Put behind everything, for canvases that are not opaque themselves. Transparent by default. */
+  background?: Color;
+}
+
 export interface CameraState {
   /** World point at the left edge of the viewport. */
   x: number;

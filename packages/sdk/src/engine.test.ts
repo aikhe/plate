@@ -12,6 +12,10 @@ class FakeWebGl {
   framebufferStatus = 0x8cd5;
   /** Image uploads: the source, or the size of raw ones. */
   uploads: unknown[] = [];
+  /** Areas read from the canvas, as `[x, y, width, height]` from the bottom left. */
+  reads: number[][] = [];
+  /** RGBA of a canvas pixel, with `y` going up. */
+  pixelAt: (x: number, y: number) => readonly number[] = () => [0, 0, 0, 0];
 }
 
 /** Answers every WebGL call with something truthy, unless `FakeWebGl` defines it. */
@@ -27,6 +31,15 @@ const createContext = () => {
           // Data textures are allocated without pixels.
           const source = args.at(-1);
           if (source != null) target.uploads.push(args.length > 6 ? args.slice(3, 5) : source);
+        };
+      }
+      if (key === 'readPixels') {
+        return (...args: [number, number, number, number, number, number, Uint8Array]) => {
+          const [x, y, width, height, , , pixels] = args;
+          target.reads.push([x, y, width, height]);
+          for (let i = 0; i < width * height; i++) {
+            pixels.set(target.pixelAt(x + (i % width), y + Math.floor(i / width)), i * 4);
+          }
         };
       }
       if (key === 'createProgram') return () => ({ id: ++target.programCount });
@@ -47,6 +60,13 @@ const createCanvas = () => {
     getContext: () => context,
   });
   return { canvas: canvas as unknown as HTMLCanvasElement, state };
+};
+
+/** Has no layout size, unlike `createCanvas`. */
+const createOffscreenCanvas = (width: number, height: number) => {
+  const { state, context } = createContext();
+  const canvas = Object.assign(new EventTarget(), { width, height, getContext: () => context });
+  return { canvas: canvas as unknown as OffscreenCanvas, state };
 };
 
 beforeAll(() => {
@@ -101,6 +121,125 @@ describe('PlateEngine', () => {
     expect(engine.nodeCount()).toBe(1);
     engine.clear();
     expect(engine.nodeCount()).toBe(0);
+    engine.dispose();
+  });
+
+  test('lists every node under a point, topmost first', async () => {
+    const engine = await createPlateEngine(createCanvas().canvas, { dpr: 2 });
+    const size = { width: 100, height: 100, fill: '#000' };
+    const line = new PathBuilder().moveTo(0, 50).lineTo(100, 50).build();
+    engine.batch((batch) =>
+      batch
+        .upsertRect(1, { ...size, zOrder: 1 })
+        .upsertFrame(2, size)
+        .upsertPath(3, { parent: 2, path: line, stroke: { paint: '#000', width: 1 } })
+        .upsertRect(4, { ...size, visible: false }),
+    );
+    expect(engine.hitTestAll(20, 20)).toEqual([1, 2]);
+    expect(engine.hitTestAll(20, 53)).toEqual([1, 2]);
+    expect(engine.hitTestAll(20, 53, 4)).toEqual([1, 3, 2]);
+    expect(engine.hitTestAll(500, 500, 4)).toEqual([]);
+
+    engine.remove(1);
+    expect(engine.hitTest(20, 53)).toBe(2);
+    expect(engine.hitTest(20, 53, 4)).toBe(3);
+    // Stays the same size on screen.
+    engine.setCamera({ zoom: 0.1 });
+    expect(engine.hitTest(5, 8, 4)).toBe(3);
+    engine.setCamera({ zoom: 10 });
+    expect(engine.hitTest(50, 508, 4)).toBe(2);
+    engine.dispose();
+  });
+
+  describe('readPixels', () => {
+    /** Red grows to the right and green downwards, on the 100x100 pixels of the fake context. */
+    const createReadable = async (alpha: number) => {
+      const { canvas, state } = createCanvas();
+      const engine = await createPlateEngine(canvas, { dpr: 1 });
+      const premultiply = (value: number) => Math.round((value * alpha) / 255);
+      state.pixelAt = (x, y) => [premultiply(x), premultiply(99 - y), 0, alpha];
+      return { engine, state };
+    };
+
+    test('returns rows from top to bottom', async () => {
+      const { engine, state } = await createReadable(255);
+      const pixels = engine.readPixels(10, 20, 2, 2);
+      expect(pixels).toBeInstanceOf(Uint8ClampedArray);
+      expect([...pixels]).toEqual(
+        [[10, 20, 0, 255], [11, 20, 0, 255], [10, 21, 0, 255], [11, 21, 0, 255]].flat(),
+      );
+      expect(state.reads).toEqual([[10, 78, 2, 2]]);
+      engine.dispose();
+    });
+
+    test('leaves everything outside of the canvas transparent', async () => {
+      const { engine, state } = await createReadable(255);
+      const empty = [0, 0, 0, 0];
+      expect([...engine.readPixels(-1, -1, 2, 2)]).toEqual([
+        ...empty,
+        ...empty,
+        ...empty,
+        ...[0, 0, 0, 255],
+      ]);
+      expect([...engine.readPixels(99, 99, 2, 1)]).toEqual([99, 99, 0, 255, ...empty]);
+      expect(state.reads).toEqual([
+        [0, 99, 1, 1],
+        [99, 0, 1, 1],
+      ]);
+
+      state.reads = [];
+      for (const [x, y] of [[100, 0], [0, -5], [1e12, -1e12], [Number.NaN, 200]] as const) {
+        expect([...engine.readPixels(x, y, 1, 1)]).toEqual(empty);
+      }
+      for (const size of [0, -5, Number.NaN]) {
+        expect(engine.readPixels(0, 0, size, 5)).toHaveLength(0);
+      }
+      expect(state.reads).toEqual([]);
+      expect(() => engine.readPixels(0, 0, 1e9, 1e9)).toThrow('too many to read at once');
+      expect(engine.readPixels(0, 0, 1, 1)).toHaveLength(4);
+      engine.dispose();
+    });
+
+    test('converts to straight colors, or puts them on a background', async () => {
+      const { engine, state } = await createReadable(128);
+      // Hex #336699 at half opacity.
+      state.pixelAt = () => [26, 51, 77, 128];
+      const read = (background?: string) => [...engine.readPixels(0, 0, 1, 1, { background })];
+      expect(read()).toEqual([52, 102, 153, 128]);
+      expect(read('#fff')).toEqual([153, 178, 204, 255]);
+      state.pixelAt = () => [0, 0, 0, 0];
+      expect(read()).toEqual([0, 0, 0, 0]);
+      expect(read('#123456')).toEqual([0x12, 0x34, 0x56, 255]);
+      engine.dispose();
+    });
+
+    test('is transparent while the context is lost', async () => {
+      const { engine, state } = await createReadable(255);
+      state.isLost = true;
+      expect([...engine.readPixels(0, 0, 1, 1)]).toEqual([0, 0, 0, 0]);
+      expect(state.reads).toEqual([]);
+      engine.dispose();
+    });
+  });
+
+  test('draws on an offscreen canvas', async () => {
+    const { canvas, state } = createOffscreenCanvas(64, 32);
+    Object.assign(globalThis, { devicePixelRatio: 2 });
+    const engine = await createPlateEngine(canvas);
+    Reflect.deleteProperty(globalThis, 'devicePixelRatio');
+    expect([canvas.width, canvas.height]).toEqual([64, 32]);
+    engine.resize(100, 100);
+    expect([canvas.width, canvas.height]).toEqual([100, 100]);
+    engine.upsertRect(1, { width: 10, height: 10, fill: '#000' });
+    expect(engine.render().drawCalls).toBe(1);
+
+    state.isLost = true;
+    const lost = new Event('webglcontextlost', { cancelable: true });
+    canvas.dispatchEvent(lost);
+    expect(lost.defaultPrevented).toBe(true);
+    state.isLost = false;
+    canvas.dispatchEvent(new Event('webglcontextrestored'));
+    expect(engine.render()).toMatchObject({ drawCalls: 1, gpuUploads: 0 });
     engine.dispose();
   });
 
