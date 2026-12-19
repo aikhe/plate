@@ -1,5 +1,5 @@
 {
-  "name": "plate",
+  "name": "@aikhe/plate",
   "version": "0.1.0",
   "description": "Fast, resolution-independent 2D vector graphics for the browser, powered by Rust, WebAssembly, and WebGL2",
   "type": "module",
@@ -30,8 +30,12 @@
     "wasm/plate_wasm.js",
     "wasm/plate_wasm.d.ts",
     "wasm/plate_wasm_bg.wasm",
-    "README.md"
+    "README.md",
+    "LICENSE"
   ],
+  "publishConfig": {
+    "access": "public"
+  },
   "sideEffects": false,
   "scripts": {
     "build": "tsc -p tsconfig.build.json",
