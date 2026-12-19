@@ -5,10 +5,9 @@ pub mod protocol;
 use js_sys::Object;
 use plate_math::{Aabb, Color, Vec2};
 use plate_scene::{Camera, NodeId, Scene, Shape};
-use plate_webgl2::{Grid, GridStyle, RendererError, WebGl2Renderer};
+use plate_webgl2::{Canvas, Grid, GridStyle, PixelArea, RendererError, WebGl2Renderer};
 use protocol::{Command, InputError, NodeInput};
-use wasm_bindgen::prelude::*;
-use web_sys::HtmlCanvasElement;
+use wasm_bindgen::{prelude::*, Clamped};
 
 /// A scene, a camera, and a renderer bound to one canvas.
 ///
@@ -26,19 +25,18 @@ pub struct PlateWasmEngine {
 #[wasm_bindgen]
 impl PlateWasmEngine {
     /// Takes over a canvas. Starts at the canvas's layout size, or at its `width` and `height`
-    /// attributes when it is not laid out yet. Throws when WebGL2 is not available.
+    /// attributes when it has no layout, like any `OffscreenCanvas`. Throws when WebGL2 is not available.
     ///
     /// To recover from a lost GPU context, call `preventDefault()` on the canvas's
     /// `webglcontextlost` event and `render` once, then upload every image again and `render` on
     /// `webglcontextrestored`.
     #[wasm_bindgen(constructor)]
-    pub fn new(canvas: HtmlCanvasElement, dpr: f32) -> Result<PlateWasmEngine, JsValue> {
-        let layout = [canvas.client_width(), canvas.client_height()].map(|size| size as f32);
-        let [width, height] = if layout.contains(&0.0) {
-            [canvas.width(), canvas.height()].map(|size| size as f32)
-        } else {
-            layout
-        };
+    pub fn new(canvas: Canvas, dpr: f32) -> Result<PlateWasmEngine, JsValue> {
+        let [width, height] = match (canvas.client_width(), canvas.client_height()) {
+            (Some(width @ 1..), Some(height @ 1..)) => [width, height],
+            _ => [canvas.width(), canvas.height()],
+        }
+        .map(|size| size as f32);
         let renderer = WebGl2Renderer::new(canvas).map_err(renderer_error)?;
         let mut engine = Self {
             scene: Scene::new(),
@@ -384,10 +382,24 @@ impl PlateWasmEngine {
         Ok(())
     }
 
-    /// ID of the topmost node under a point in CSS pixels, or 0.
-    pub fn hit_test(&self, screen_x: f32, screen_y: f32) -> f64 {
+    /// ID of the topmost node under a point in CSS pixels, or 0. Strokes thinner than
+    /// `tolerance_px` on either side can be hit from that far away.
+    pub fn hit_test(&self, screen_x: f32, screen_y: f32, tolerance_px: Option<f32>) -> f64 {
         let point = self.camera.screen_to_world(Vec2::new(screen_x, screen_y));
-        self.scene.hit_test(point).map_or(0.0, |id| id.0 as f64)
+        let tolerance = tolerance_px.unwrap_or(0.0) / self.camera.zoom;
+        self.scene
+            .hit_test_with_tolerance(point, tolerance)
+            .map_or(0.0, |id| id.0 as f64)
+    }
+
+    /// IDs of all nodes under a point in CSS pixels, topmost first. Takes the same tolerance as
+    /// `hit_test`.
+    pub fn hit_test_all(&self, screen_x: f32, screen_y: f32, tolerance_px: f32) -> Box<[f64]> {
+        let point = self.camera.screen_to_world(Vec2::new(screen_x, screen_y));
+        let nodes = self
+            .scene
+            .hit_test_all(point, tolerance_px / self.camera.zoom);
+        nodes.into_iter().map(|id| id.0 as f64).collect()
     }
 
     /// IDs of visible nodes touching a world-space rectangle, in draw order.
@@ -406,6 +418,33 @@ impl PlateWasmEngine {
     pub fn render(&mut self) -> Box<[u32]> {
         let stats = self.renderer.render(&mut self.scene, &self.camera);
         Box::new(stats.to_array())
+    }
+
+    /// Draws a frame, and returns an area of it as straight RGBA bytes, rows from top to bottom.
+    /// Takes whole device pixels from the top left. Pixels outside of the canvas are transparent.
+    /// `r`, `g`, `b`, and `a` are what to put behind everything, as straight RGBA from 0 to 1.
+    pub fn read_pixels(
+        &mut self,
+        x: f64,
+        y: f64,
+        width: f64,
+        height: f64,
+        r: f32,
+        g: f32,
+        b: f32,
+        a: f32,
+    ) -> Result<Clamped<Vec<u8>>, JsValue> {
+        // Casts saturate, where converting in JS would wrap around.
+        let area = PixelArea {
+            x: x.floor() as i32,
+            y: y.floor() as i32,
+            width: width as u32,
+            height: height as u32,
+        };
+        self.renderer
+            .read_pixels(&mut self.scene, &self.camera, area, Color::new(r, g, b, a))
+            .map(Clamped)
+            .map_err(renderer_error)
     }
 }
 

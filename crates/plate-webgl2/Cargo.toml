@@ -13,7 +13,6 @@ plate-geometry.workspace = true
 js-sys.workspace = true
 wasm-bindgen.workspace = true
 web-sys = { workspace = true, features = [
-    "HtmlCanvasElement",
     "HtmlImageElement",
     "WebGl2RenderingContext",
     "WebGlBuffer",

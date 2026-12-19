@@ -21,6 +21,8 @@ pub enum RendererError {
     Resource(&'static str),
     /// An image cannot be uploaded, with the reason.
     Image(String),
+    /// There is no memory to read this many pixels, as width and height.
+    ReadSize([u32; 2]),
 }
 
 impl fmt::Display for RendererError {
@@ -30,6 +32,9 @@ impl fmt::Display for RendererError {
             Self::Shader(message) => write!(f, "shader error: {message}"),
             Self::Resource(kind) => write!(f, "could not create a WebGL {kind}"),
             Self::Image(reason) => write!(f, "could not upload the image: {reason}"),
+            Self::ReadSize([width, height]) => {
+                write!(f, "{width}x{height} pixels are too many to read at once")
+            }
         }
     }
 }

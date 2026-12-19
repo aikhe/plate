@@ -6,17 +6,18 @@ use plate_math::{Aabb, Color, Vec2};
 use plate_scene::{Camera, NodeId, ResolvedNode, Scene};
 use wasm_bindgen::{JsCast, JsValue};
 use web_sys::{
-    HtmlCanvasElement, WebGl2RenderingContext as Gl, WebGlFramebuffer, WebGlUniformLocation,
-    WebGlVertexArrayObject,
+    WebGl2RenderingContext as Gl, WebGlFramebuffer, WebGlUniformLocation, WebGlVertexArrayObject,
 };
 
 use crate::cache_fbo::{Frame, LayerKind, LayerPlanner, LayerTarget, LayerView, Source};
+use crate::canvas::Canvas;
 use crate::draw_list::{BatchKind, ClipMask, DrawCommand, DrawList, Slack};
 use crate::geometry_cache::GeometryCache;
 use crate::gl::{create_layout, DataTexture, InstanceBuffer, Program, RendererError};
 use crate::grid::{Grid, GridLevel, GridStyle};
 use crate::images::{check_image, ImagePixels, ImageStore};
 use crate::instance::{matrix_of, ImageInstance, SdfInstance, SlugInstance};
+use crate::readback::{flatten, PixelArea};
 use crate::sandwich::{Middle, Plan, Sandwich};
 use crate::scratch::ScratchPool;
 use crate::shaders;
@@ -75,7 +76,7 @@ impl RenderStats {
 /// do so if the page calls `preventDefault()` on the canvas's `webglcontextlost` event. Images have
 /// to be uploaded again afterwards, since the renderer keeps no copy of their pixels.
 pub struct WebGl2Renderer {
-    canvas: HtmlCanvasElement,
+    canvas: Canvas,
     gl: Gl,
     /// Gone while the context is lost.
     gpu: Option<Gpu>,
@@ -90,7 +91,7 @@ pub struct WebGl2Renderer {
 }
 
 impl WebGl2Renderer {
-    pub fn new(canvas: HtmlCanvasElement) -> Result<Self, RendererError> {
+    pub fn new(canvas: Canvas) -> Result<Self, RendererError> {
         let options = Object::new();
         for (key, value) in [
             ("alpha", JsValue::TRUE),
@@ -103,7 +104,7 @@ impl WebGl2Renderer {
             Reflect::set(&options, &key.into(), &value).map_err(|_| RendererError::Unsupported)?;
         }
         let gl: Gl = canvas
-            .get_context_with_context_options("webgl2", &options)
+            .get_context("webgl2", &options)
             .ok()
             .flatten()
             .and_then(|context| context.dyn_into().ok())
@@ -318,6 +319,41 @@ impl WebGl2Renderer {
             curve_count: list.curve_count,
             gpu_upload_count,
         }
+    }
+
+    /// Draws a frame, then reads an area of it as straight RGBA bytes, rows from top to bottom. The
+    /// browser may empty the canvas between frames, so there is no reading without drawing.
+    ///
+    /// Colors are those on top of `background`, on canvases that are not opaque themselves. Pixels
+    /// outside of the canvas are transparent, as are all of them while the context is lost.
+    pub fn read_pixels(
+        &mut self,
+        scene: &mut Scene,
+        camera: &Camera,
+        area: PixelArea,
+        background: Color,
+    ) -> Result<Vec<u8>, RendererError> {
+        let mut pixels = area.blank()?;
+        self.render(scene, camera);
+        let gl = &self.gl;
+        let size = [gl.drawing_buffer_width(), gl.drawing_buffer_height()];
+        if let Some(part) = self.gpu.as_ref().and_then(|_| area.on_canvas(size)) {
+            let mut bottom_up = part.blank()?;
+            gl.bind_framebuffer(Gl::FRAMEBUFFER, None);
+            // Only fails for reasons that leave the pixels transparent, such as a lost context.
+            let _ = gl.read_pixels_with_opt_u8_array(
+                part.x,
+                size[1] - part.y - part.height as i32,
+                part.width as i32,
+                part.height as i32,
+                Gl::RGBA,
+                Gl::UNSIGNED_BYTE,
+                Some(&mut bottom_up),
+            );
+            area.place(&mut pixels, part, &bottom_up);
+        }
+        flatten(&mut pixels, background);
+        Ok(pixels)
     }
 }
 
