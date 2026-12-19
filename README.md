@@ -25,7 +25,8 @@ See [docs/architecture.md](docs/architecture.md) for atlas layouts, shader contr
 | **Primitives** | Clipping `Frame` (with optional corner radii and checkerboard), `Group` with isolated opacity, `Image` (UV crop, smooth or pixelated), `Rect` (4 independent corner radii), `Ellipse`, `Path` (lines, quadratic & cubic Béziers, holes) |
 | **Fills** | Solid RGBA, linear gradients, radial gradients with focal point and `gradientTransform`, `nonzero` and `evenodd` fill rules |
 | **Strokes** | `center`, `inside`, and `outside` alignment; `miter`, `round`, and `bevel` joins; `butt`, `round`, and `square` caps |
-| **Camera & queries** | Screen/world transforms, zoom-at-cursor, `fitScene`, frustum culling, exact SDF/winding `hitTest`, marquee `queryRect` |
+| **Camera & queries** | Screen/world transforms, zoom-at-cursor, `fitScene`, frustum culling, exact SDF/winding `hitTest` and `hitTestAll` with stroke tolerance, marquee `queryRect` |
+| **Output** | `HTMLCanvasElement` or `OffscreenCanvas`, straight RGBA `readPixels` |
 | **Scale & editing** | Batched binary WASM command buffer, incremental `setTransform`, offscreen FBO layer cache (`setInteractive`), 3-layer drag cache (`setActiveNodes`) |
 
 ## Workspace
@@ -37,14 +38,18 @@ See [docs/architecture.md](docs/architecture.md) for atlas layouts, shader contr
 | [crates/plate-geometry](crates/plate-geometry/src/lib.rs) | Slug curve/band atlas packer, 16-column gradient atlas, and stroke expander |
 | [crates/plate-webgl2](crates/plate-webgl2/src/lib.rs) | Instanced WebGL2 renderer, GLSL ES 3.00 shaders, layer cache, and drag sandwich |
 | [crates/plate-wasm](crates/plate-wasm/src/lib.rs) | `wasm-bindgen` engine wrapper and 4-byte-aligned binary command protocol |
-| [packages/sdk](packages/sdk/README.md) | Zero-dependency TypeScript SDK with `PathBuilder`, `parseSvgPath`, and `BatchBuilder` |
+| [packages/sdk](packages/sdk/README.md) | `@aikhe/plate`, the zero-dependency TypeScript SDK with `PathBuilder`, `parseSvgPath`, and `BatchBuilder` |
 
 ## Interfaces
 
 ### TypeScript SDK
 
+```sh
+npm install @aikhe/plate
+```
+
 ```ts
-import { Affine2D, createPlateEngine, parseSvgPath } from 'plate';
+import { Affine2D, createPlateEngine, parseSvgPath } from '@aikhe/plate';
 
 const engine = await createPlateEngine(document.querySelector('canvas')!, {
   background: '#f4f4f4',

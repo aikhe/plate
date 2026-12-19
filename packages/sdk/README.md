@@ -2,8 +2,12 @@
 
 Fast, resolution-independent 2D vector graphics for the browser. A retained scene graph in Rust, drawn with WebGL2. No runtime dependencies.
 
+```sh
+npm install @aikhe/plate
+```
+
 ```ts
-import { Affine2D, createPlateEngine, parseSvgPath } from 'plate';
+import { Affine2D, createPlateEngine, parseSvgPath } from '@aikhe/plate';
 
 const engine = await createPlateEngine(document.querySelector('canvas')!, {
   background: '#fff',
@@ -122,6 +126,13 @@ window.addEventListener('resize', () => {
 });
 ```
 
+Both hit tests take a tolerance in CSS pixels, which makes thin strokes and open paths easy to pick at any zoom. Fills are always tested exactly.
+
+```ts
+engine.hitTest(x, y, 4); // topmost node
+engine.hitTestAll(x, y, 4); // every node, topmost first
+```
+
 Scenes with thousands of visible shapes, or with paths that cover the screen several times, are drawn into a texture once and copied from there, so panning stays cheap. To keep zooming just as smooth, tell the engine when the camera is moving:
 
 ```ts
@@ -155,6 +166,21 @@ engine.setActiveNodes([]);
 engine.render();
 ```
 
+## Reading pixels
+
+`readPixels` draws a frame and returns part of it as straight RGBA bytes, ready for `ImageData`. It takes device pixels from the top left. Whatever is outside of the canvas is transparent.
+
+```ts
+const [r, g, b] = engine.readPixels(x * devicePixelRatio, y * devicePixelRatio, 1, 1);
+
+const pixels = engine.readPixels(0, 0, 256, 256, { background: '#fff' });
+const thumbnail = new ImageData(pixels, 256, 256);
+```
+
+The engine also runs on an `OffscreenCanvas`, in a worker too. Its size counts as device pixels unless you pass a `dpr`.
+
+## Lost contexts
+
 A lost WebGL context restores itself, uploads its images again, and redraws.
 
 ## Loading the WASM file
@@ -163,10 +189,10 @@ Vite and other bundlers that understand `new URL(..., import.meta.url)` need no 
 
 ```ts
 // vite.config.ts
-export default { optimizeDeps: { exclude: ['plate'] } };
+export default { optimizeDeps: { exclude: ['@aikhe/plate'] } };
 ```
 
-Anywhere else, host `plate/wasm/plate_wasm_bg.wasm` yourself and pass its address as `wasmUrl`.
+Anywhere else, host `@aikhe/plate/wasm/plate_wasm_bg.wasm` yourself and pass its address as `wasmUrl`.
 
 ## License
 

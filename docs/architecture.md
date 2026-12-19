@@ -7,6 +7,7 @@ This document summarizes the GPU data layouts, rendering passes, and caching str
 - **Monotonic IDs:** `NodeId(u64)` is never reused (`0` is reserved for "no node"). JS callers supply positive safe integers (`<= 2^53 - 1`).
 - **Coordinate conventions:** `Frame`, `Rect`, and `Image` occupy `[0..width, 0..height]` in local space; `Ellipse` is centered at `(0, 0)` with radii `(rx, ry)`; `Camera` `(x, y)` is the world point at the viewport's top-left in CSS pixels.
 - **Incremental transforms:** Calling `Scene::set_transform` on an already-laid-out scene updates only the moved node's subtree and refits its leaf/ancestor AABBs in [spatial_index.rs](../crates/plate-scene/src/spatial_index.rs) without rebuilding the full layout or BVH.
+- **Hit tolerance:** `Scene::hit_test_all` queries the BVH with a box as wide as the tolerance, then tests each candidate exactly. A stroke is hit if the point is on it, or within the tolerance of its middle, measured in world units so that scaled nodes are no harder to pick.
 
 ## 2. GPU Texture Atlases
 
@@ -35,6 +36,10 @@ A `Frame` or `Group` with an opacity between 0 and 1 fades as a whole. [draw_lis
 
 Scratch buffers show the same view as their target, so clips and cameras need no special cases. Only the group's bounds are cleared and copied. There is one buffer per nesting level, freed when a frame does not need it.
 
+### Pixel readback
+
+Browsers may clear the drawing buffer between frames (`preserveDrawingBuffer` is off), so `WebGl2Renderer::read_pixels` always draws a frame first. [readback.rs](../crates/plate-webgl2/src/readback.rs) reads only the part that is on the canvas, flips its rows, and turns premultiplied colors into straight ones.
+
 ## 4. Caching Layers
 
 - **Viewport & whole-scene FBO cache** ([cache_fbo.rs](../crates/plate-webgl2/src/cache_fbo.rs)): Activates when `>= 1,500` shapes are visible, or when the bounds of visible paths cover the viewport `>= 2.5` times, since every Slug fragment walks curves. Uploading or removing an image refills it. Caches the whole scene when it fits inside `3072 px`, or a viewport runway otherwise, keeping a low-res whole-scene fallback so fast pans past the runway never flash blank space. `setInteractive(true)` blits smoothly during continuous zoom and snaps crisp when `setInteractive(false)` settles.
@@ -42,4 +47,4 @@ Scratch buffers show the same view as their target, so clips and cameras need no
 
 ## 5. Binary Command Buffer
 
-`PlateWasmEngine::apply_commands` ([protocol.rs](../crates/plate-wasm/src/protocol.rs)) consumes a single little-endian, 4-byte-aligned byte stream built by `BatchBuilder` ([protocol.ts](../packages/sdk/src/protocol.ts)). The entire batch is validated before mutating the scene, so malformed input throws without partial writes.
+`PlateWasmEngine::apply_commands` ([protocol.rs](../crates/plate-wasm/src/protocol.rs)) consumes a single little-endian, 4-byte-aligned byte stream built by `BatchBuilder` in `@aikhe/plate` ([protocol.ts](../packages/sdk/src/protocol.ts)). The entire batch is validated before mutating the scene, so malformed input throws without partial writes.
