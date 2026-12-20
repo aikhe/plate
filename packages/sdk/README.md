@@ -53,9 +53,10 @@ You choose the IDs: any positive integer. An upsert adds a node, or replaces it 
 | `upsertEllipse` | center   |                                                                        |
 | `upsertPath`    | local    | From `PathBuilder` or `parseSvgPath`, with `nonzero` or `evenodd` fill |
 | `upsertImage`   | top left | Shows all or part of an uploaded image, smooth or pixelated            |
-| `upsertGroup`   | parent   | No shape of its own, only children                                     |
+| `upsertGroup`   | parent   | Container with optional isolated opacity and arbitrary vector `clipPath` |
+| `upsertText`    | top left | GPU Slug glyphs from a registered TrueType/OpenType font               |
 
-Every node takes a `parent`, `zOrder`, `transform`, `visible`, and `opacity`. All but images and groups also take a `fill` and `stroke`. Colors are hex strings or `[r, g, b, a]` from 0 to 1.
+Every node takes a `parent`, `zOrder`, `transform`, `visible`, `opacity`, `blendMode`, and `effects`. All but images and groups also take a `fill` and `stroke`. Colors are hex strings or `[r, g, b, a]` from 0 to 1.
 
 Groups and frames fade as one picture, like SVG `<g opacity>`: children that overlap do not show through each other.
 
@@ -78,6 +79,42 @@ engine.upsertEllipse(4, {
 ```
 
 Hit tests skip the gaps. Pass a tolerance to pick a dashed stroke between its dashes.
+
+## Vector clip paths, blend modes & effects
+
+Groups accept an arbitrary local-space `clipPath` (`nonzero` or `evenodd`) with antialiased Slug masking and exact hit-test clipping. Any node or group also supports all 16 W3C `blendMode`s and `layer-blur` / `drop-shadow` effects:
+
+```ts
+engine.batch((batch) => {
+  batch
+    .upsertGroup(1, { clipPath: parseSvgPath('M80 10 L150 150 L10 150 Z') })
+    .upsertRect(2, {
+      parent: 1,
+      width: 160,
+      height: 160,
+      fill: '#e63946',
+      blendMode: 'multiply',
+      effects: [{ type: 'drop-shadow', dx: 6, dy: 8, blur: 6, spread: 2, color: '#0006' }],
+    });
+});
+```
+
+## GPU Text
+
+Register any `.ttf` or `.otf` font once and render crisp GPU Slug text at any zoom level with fills, gradients, strokes, word-wrapping, alignment, and exact glyph hit-testing:
+
+```ts
+const fontBytes = new Uint8Array(await (await fetch('/Inter.ttf')).arrayBuffer());
+engine.registerFont(1, fontBytes);
+engine.upsertText(10, {
+  fontId: 1,
+  text: 'Razor sharp at 10,000% zoom',
+  fontSize: 32,
+  maxWidth: 320,
+  align: 'center',
+  fill: '#111',
+});
+```
 
 ## Images
 
