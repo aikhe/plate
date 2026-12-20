@@ -158,3 +158,105 @@ impl Stroke {
         self.width > 0.0 && range.contains(&signed_distance)
     }
 }
+
+/// W3C Compositing and Blending Level 1 blend modes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[repr(u8)]
+pub enum BlendMode {
+    #[default]
+    Normal = 0,
+    Multiply = 1,
+    Screen = 2,
+    Overlay = 3,
+    Darken = 4,
+    Lighten = 5,
+    ColorDodge = 6,
+    ColorBurn = 7,
+    HardLight = 8,
+    SoftLight = 9,
+    Difference = 10,
+    Exclusion = 11,
+    Hue = 12,
+    Saturation = 13,
+    Color = 14,
+    Luminosity = 15,
+}
+
+impl BlendMode {
+    pub fn from_code(code: u8) -> Option<Self> {
+        Some(match code {
+            0 => Self::Normal,
+            1 => Self::Multiply,
+            2 => Self::Screen,
+            3 => Self::Overlay,
+            4 => Self::Darken,
+            5 => Self::Lighten,
+            6 => Self::ColorDodge,
+            7 => Self::ColorBurn,
+            8 => Self::HardLight,
+            9 => Self::SoftLight,
+            10 => Self::Difference,
+            11 => Self::Exclusion,
+            12 => Self::Hue,
+            13 => Self::Saturation,
+            14 => Self::Color,
+            15 => Self::Luminosity,
+            _ => return None,
+        })
+    }
+}
+
+/// Post-processing filter applied to a node or group's rendered pixels.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Effect {
+    /// Gaussian blur with standard deviation `radius` in local units (matching CSS `blur(radius)`).
+    LayerBlur { radius: f32 },
+    /// Drop shadow cast behind the node (`blur` is the Gaussian standard deviation in local units).
+    DropShadow {
+        dx: f32,
+        dy: f32,
+        blur: f32,
+        spread: f32,
+        color: Color,
+    },
+}
+
+impl Effect {
+    /// Expands `bounds` so it covers everything this effect can paint (3 sigma for Gaussian blur).
+    pub fn expand_bounds(self, bounds: plate_math::Aabb) -> plate_math::Aabb {
+        if bounds.is_empty() {
+            return bounds;
+        }
+        match self {
+            Self::LayerBlur { radius } => {
+                let pad = if radius.is_finite() {
+                    radius.max(0.0) * 3.0
+                } else {
+                    0.0
+                };
+                bounds.expand(pad)
+            }
+            Self::DropShadow {
+                dx,
+                dy,
+                blur,
+                spread,
+                ..
+            } => {
+                let dx = if dx.is_finite() { dx } else { 0.0 };
+                let dy = if dy.is_finite() { dy } else { 0.0 };
+                let blur = if blur.is_finite() { blur.max(0.0) } else { 0.0 };
+                let spread = if spread.is_finite() {
+                    spread.max(0.0)
+                } else {
+                    0.0
+                };
+                let shifted = plate_math::Aabb {
+                    min: plate_math::Vec2::new(bounds.min.x + dx, bounds.min.y + dy),
+                    max: plate_math::Vec2::new(bounds.max.x + dx, bounds.max.y + dy),
+                };
+                bounds.union(shifted.expand(spread + blur * 3.0))
+            }
+        }
+    }
+}

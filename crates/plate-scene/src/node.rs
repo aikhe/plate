@@ -2,7 +2,9 @@ use std::f32::consts::SQRT_2;
 
 use plate_math::{Aabb, Affine2D, Vec2};
 
-use crate::{sdf, Paint, PathData, Shape, Stroke, StrokeCap, StrokeJoin, StrokePosition};
+use crate::{
+    sdf, BlendMode, Effect, Paint, PathData, Shape, Stroke, StrokeCap, StrokeJoin, StrokePosition,
+};
 
 /// Stable node handle. [`Scene::insert`](crate::Scene::insert) never hands out an ID the scene has
 /// seen before, so a stale handle cannot point at a different node.
@@ -31,6 +33,8 @@ pub struct SceneNode {
     pub stroke: Option<Stroke>,
     /// Optional local-space path that clips this node's descendants.
     pub clip_path: Option<PathData>,
+    pub blend_mode: BlendMode,
+    pub effects: Vec<Effect>,
 }
 
 impl SceneNode {
@@ -47,13 +51,17 @@ impl SceneNode {
             fill: None,
             stroke: None,
             clip_path: None,
+            blend_mode: BlendMode::Normal,
+            effects: Vec::new(),
         }
     }
 
-    /// Checks if everything in this node is drawn together before it fades, like SVG `<g opacity>`,
-    /// or masked by an arbitrary clip path. Other nodes pass their opacity on to each child instead.
+    /// Checks if everything in this node is drawn together before it fades, blends, filters,
+    /// or is masked by an arbitrary clip path. Other nodes pass their opacity on to each child.
     pub fn is_isolated(&self) -> bool {
         self.clip_path.is_some()
+            || self.blend_mode != BlendMode::Normal
+            || !self.effects.is_empty()
             || matches!(self.shape, Shape::Frame { .. } | Shape::Group)
                 && self.opacity > 0.0
                 && self.opacity < 1.0
@@ -66,28 +74,32 @@ impl SceneNode {
         matches!(self.shape, Shape::Path(_)) || self.shape.is_paintable() && is_dashed()
     }
 
-    /// Local bounds including the stroke. May overestimate paths with miter joins or square caps.
+    /// Local bounds including stroke and layer effects. May overestimate paths with miter joins or
+    /// square caps.
     pub fn local_bounds(&self) -> Aabb {
-        let bounds = self.shape.bounds();
-        let Some(stroke) = self.stroke.as_ref().filter(|_| self.shape.is_paintable()) else {
-            return bounds;
-        };
-        let is_path = matches!(self.shape, Shape::Path(_));
-        let reach = match stroke.position {
-            StrokePosition::Outside => stroke.width,
-            // Open paths ignore the position and stay centered.
-            StrokePosition::Inside if !is_path => 0.0,
-            StrokePosition::Center | StrokePosition::Inside => stroke.width * 0.5,
-        };
-        let miter = match stroke.join {
-            StrokeJoin::Miter if is_path => stroke.miter_limit.max(1.0),
-            _ => 1.0,
-        };
-        let cap = match stroke.cap {
-            StrokeCap::Square if self.is_drawn_as_path() => SQRT_2,
-            _ => 1.0,
-        };
-        bounds.expand((reach * miter.max(cap)).max(0.0))
+        let mut bounds = self.shape.bounds();
+        if let Some(stroke) = self.stroke.as_ref().filter(|_| self.shape.is_paintable()) {
+            let is_path = matches!(self.shape, Shape::Path(_));
+            let reach = match stroke.position {
+                StrokePosition::Outside => stroke.width,
+                // Open paths ignore the position and stay centered.
+                StrokePosition::Inside if !is_path => 0.0,
+                StrokePosition::Center | StrokePosition::Inside => stroke.width * 0.5,
+            };
+            let miter = match stroke.join {
+                StrokeJoin::Miter if is_path => stroke.miter_limit.max(1.0),
+                _ => 1.0,
+            };
+            let cap = match stroke.cap {
+                StrokeCap::Square if self.is_drawn_as_path() => SQRT_2,
+                _ => 1.0,
+            };
+            bounds = bounds.expand((reach * miter.max(cap)).max(0.0));
+        }
+        for effect in &self.effects {
+            bounds = effect.expand_bounds(bounds);
+        }
+        bounds
     }
 
     /// Checks if a local point touches painted pixels. Frames and images are always solid.

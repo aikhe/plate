@@ -4,8 +4,8 @@ use std::ops::Range;
 
 use plate_math::{Aabb, Affine2D, Color};
 use plate_scene::{
-    sdf, Camera, NodeId, Paint, PathCmd, PathData, ResolvedNode, Scene, SceneNode, Shape, Stroke,
-    StrokeJoin, StrokePosition,
+    sdf, BlendMode, Camera, Effect, NodeId, Paint, PathCmd, PathData, ResolvedNode, Scene,
+    SceneNode, Shape, Stroke, StrokeJoin, StrokePosition,
 };
 
 use crate::geometry_cache::{GeometryCache, PaintSlot};
@@ -61,16 +61,97 @@ pub struct Batch {
     pub count: usize,
 }
 
-/// Drawn together at full opacity, and then masked and faded as a whole.
+/// Effect already transformed to world space for the group that owns it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum GroupEffect {
+    LayerBlur {
+        radius: f32,
+    },
+    DropShadow {
+        dx: f32,
+        dy: f32,
+        blur: f32,
+        spread: f32,
+        color: Color,
+    },
+}
+
+impl GroupEffect {
+    fn from_local(effect: Effect, world: &Affine2D) -> Self {
+        let scale = world.mean_scale();
+        match effect {
+            Effect::LayerBlur { radius } => Self::LayerBlur {
+                radius: if radius.is_finite() {
+                    radius.max(0.0) * scale
+                } else {
+                    0.0
+                },
+            },
+            Effect::DropShadow {
+                dx,
+                dy,
+                blur,
+                spread,
+                color,
+            } => {
+                let dx = if dx.is_finite() { dx } else { 0.0 };
+                let dy = if dy.is_finite() { dy } else { 0.0 };
+                Self::DropShadow {
+                    dx: world.a * dx + world.c * dy,
+                    dy: world.b * dx + world.d * dy,
+                    blur: if blur.is_finite() {
+                        blur.max(0.0) * scale
+                    } else {
+                        0.0
+                    },
+                    spread: if spread.is_finite() {
+                        spread * scale
+                    } else {
+                        0.0
+                    },
+                    color,
+                }
+            }
+        }
+    }
+
+    fn expand_bounds(self, bounds: Aabb) -> Aabb {
+        if bounds.is_empty() {
+            return bounds;
+        }
+        match self {
+            Self::LayerBlur { radius } => bounds.expand(radius.max(0.0) * 3.0),
+            Self::DropShadow {
+                dx,
+                dy,
+                blur,
+                spread,
+                ..
+            } => {
+                let shifted = Aabb {
+                    min: plate_math::Vec2::new(bounds.min.x + dx, bounds.min.y + dy),
+                    max: plate_math::Vec2::new(bounds.max.x + dx, bounds.max.y + dy),
+                };
+                bounds.union(shifted.expand(spread.max(0.0) + blur.max(0.0) * 3.0))
+            }
+        }
+    }
+}
+
+/// Drawn together at full opacity, and then masked, filtered, and blended as a whole.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Group {
     pub opacity: f32,
-    /// World area of everything in it, already cut to its clips.
+    /// World area of everything in it, already cut to its clips and expanded for effects.
     pub bounds: Aabb,
     /// Optional Slug instance in [`DrawList::slug`] whose alpha masks this group's buffer.
     pub clip_mask: Option<usize>,
     /// True when the group has a clip path with no geometry, hiding all descendants.
     pub clip_empty: bool,
+    pub blend_mode: BlendMode,
+    /// Range into [`DrawList::group_effects`].
+    pub effects_start: usize,
+    pub effects_len: usize,
 }
 
 /// Commands run in order. Groups may contain other groups.
@@ -135,6 +216,7 @@ pub struct DrawList {
     pub sdf: Vec<SdfInstance>,
     pub slug: Vec<SlugInstance>,
     pub images: Vec<ImageInstance>,
+    pub group_effects: Vec<GroupEffect>,
     pub commands: Vec<DrawCommand>,
     /// The first entry clips nothing.
     pub clips: Vec<Clip>,
@@ -233,6 +315,7 @@ impl DrawList {
         self.sdf.clear();
         self.slug.clear();
         self.images.clear();
+        self.group_effects.clear();
         self.commands.clear();
         self.masks.clear();
         self.clips.clear();
@@ -292,6 +375,16 @@ impl DrawList {
         self.close_groups(kept);
         for group in missing.into_iter().rev() {
             let (clip_mask, clip_empty) = self.pack_clip_mask(scene, group, max_scale);
+            let node = scene.get(group.id);
+            let blend_mode = node.map_or(BlendMode::Normal, |node| node.blend_mode);
+            let effects_start = self.group_effects.len();
+            if let Some(node) = node {
+                for &effect in &node.effects {
+                    self.group_effects
+                        .push(GroupEffect::from_local(effect, &group.world));
+                }
+            }
+            let effects_len = self.group_effects.len() - effects_start;
             self.open_groups.push(OpenGroup {
                 id: group.id,
                 start: self.commands.len(),
@@ -302,6 +395,9 @@ impl DrawList {
                 bounds: Aabb::EMPTY,
                 clip_mask,
                 clip_empty,
+                blend_mode,
+                effects_start,
+                effects_len,
             }));
         }
     }
@@ -352,16 +448,25 @@ impl DrawList {
     }
 
     /// Closes the innermost groups until `kept` are left. Groups with a single item go away, since
-    /// the item can fade on its own — unless the group masks its children with a clip path.
+    /// the item can fade on its own — unless the group clips, blends, or filters its contents.
     fn close_groups(&mut self, kept: usize) {
         while self.open_groups.len() > kept {
             let Some(OpenGroup { start, items, .. }) = self.open_groups.pop() else {
                 return;
             };
-            let DrawCommand::PushGroup(group) = self.commands[start] else {
+            let DrawCommand::PushGroup(mut group) = self.commands[start] else {
                 return;
             };
-            let keep_group = group.clip_mask.is_some();
+            if group.effects_len > 0 {
+                let range = group.effects_start..group.effects_start + group.effects_len;
+                for &effect in &self.group_effects[range] {
+                    group.bounds = effect.expand_bounds(group.bounds);
+                }
+                self.commands[start] = DrawCommand::PushGroup(group);
+            }
+            let keep_group = group.clip_mask.is_some()
+                || group.blend_mode != BlendMode::Normal
+                || group.effects_len > 0;
             if group.clip_empty || items == 0 {
                 self.commands.truncate(start);
                 continue;
@@ -1237,6 +1342,34 @@ mod tests {
             DrawCommand::PushGroup(group) => {
                 assert!(group.clip_mask.is_some());
                 assert!(!group.clip_empty);
+            }
+            other => panic!("expected PushGroup, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn blend_modes_and_effects_isolate_single_nodes_and_expand_bounds() {
+        let mut scene = Scene::new();
+        scene.insert(SceneNode {
+            blend_mode: BlendMode::Multiply,
+            effects: vec![Effect::DropShadow {
+                dx: 10.0,
+                dy: 20.0,
+                blur: 5.0,
+                spread: 2.0,
+                color: Color::BLACK,
+            }],
+            ..rect(50.0, 50.0)
+        });
+        let list = built(&mut scene);
+        assert_eq!(outline(&list), "1( 1 )");
+        match list.commands[0] {
+            DrawCommand::PushGroup(group) => {
+                assert_eq!(group.blend_mode, BlendMode::Multiply);
+                assert_eq!(group.effects_len, 1);
+                // Base rect is 50..60, shadow shifts to 60..70 / 70..80 and expands by 2 + 15 = 17.
+                assert!(group.bounds.max.x >= 87.0);
+                assert!(group.bounds.max.y >= 97.0);
             }
             other => panic!("expected PushGroup, got {other:?}"),
         }

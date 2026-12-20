@@ -213,4 +213,21 @@ describe('BatchBuilder', () => {
     expect(ops.slice(28)).toEqual([4, 0, 0, 0, 0, 1, 1, 4]);
     expect(floats).toEqual([...IDENTITY, 1, 0, 0, 10, 0, 10, 10]);
   });
+
+  test('writes blendMode and effects in header bytes 6..7 and trailing floats', () => {
+    const { ops, floats } = encode((batch) =>
+      batch.upsertRect(1, {
+        width: 20,
+        height: 30,
+        blendMode: 'multiply',
+        effects: [
+          { type: 'layer-blur', radius: 4 },
+          { type: 'drop-shadow', dx: 5, dy: 6, blur: 7, spread: 2, color: '#00000080' },
+        ],
+      }),
+    );
+    expect(ops[6]).toBe(1); // multiply
+    expect(ops[7]).toBe(11); // 2 (blur) + 9 (drop-shadow)
+    expect(floats.slice(-11)).toEqual([0, 4, 1, 5, 6, 7, 2, 0, 0, 0, Math.fround(128 / 255)]);
+  });
 });

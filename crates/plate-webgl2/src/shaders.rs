@@ -46,6 +46,18 @@ pub const BLIT: ShaderSource = ShaderSource {
     fragment: glsl!("blit.frag"),
 };
 
+/// Separable Gaussian blur, drop-shadow tinting, and spread dilation.
+pub const BLUR: ShaderSource = ShaderSource {
+    vertex: glsl!("blit.vert"),
+    fragment: glsl!("blur.frag"),
+};
+
+/// W3C Compositing and Blending Level 1 for isolated groups with non-Normal blend modes.
+pub const BLEND: ShaderSource = ShaderSource {
+    vertex: glsl!("blit.vert"),
+    fragment: glsl!("blend.frag"),
+};
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -82,7 +94,7 @@ mod tests {
 
     #[test]
     fn sources_are_complete() {
-        for program in [GRID, MASK, SDF, SLUG, IMAGE, BLIT] {
+        for program in [GRID, MASK, SDF, SLUG, IMAGE, BLIT, BLUR, BLEND] {
             for source in [program.vertex, program.fragment] {
                 assert!(source.starts_with("#version 300 es\n"));
                 assert_eq!(source.matches("#version").count(), 1);
@@ -100,7 +112,12 @@ mod tests {
 
     #[test]
     fn varyings_match_between_stages() {
-        for (program, varying) in [(BLIT, "vec2 v_uv;"), (MASK, "vec2 v_local;")] {
+        for (program, varying) in [
+            (BLIT, "vec2 v_uv;"),
+            (BLUR, "vec2 v_uv;"),
+            (BLEND, "vec2 v_uv;"),
+            (MASK, "vec2 v_local;"),
+        ] {
             assert_eq!(declarations(program.vertex, "out "), [varying]);
             assert_eq!(declarations(program.fragment, "in "), [varying]);
         }

@@ -167,6 +167,43 @@ export interface PathData {
   readonly fillRule: FillRule;
 }
 
+export type BlendMode =
+  | 'normal'
+  | 'multiply'
+  | 'screen'
+  | 'overlay'
+  | 'darken'
+  | 'lighten'
+  | 'color-dodge'
+  | 'color-burn'
+  | 'hard-light'
+  | 'soft-light'
+  | 'difference'
+  | 'exclusion'
+  | 'hue'
+  | 'saturation'
+  | 'color'
+  | 'luminosity';
+
+export interface LayerBlurEffect {
+  type: 'layer-blur';
+  /** Gaussian standard deviation in local units (matches CSS `blur(radius)`). */
+  radius: number;
+}
+
+export interface DropShadowEffect {
+  type: 'drop-shadow';
+  dx: number;
+  dy: number;
+  /** Gaussian standard deviation in local units (matches CSS `drop-shadow`). */
+  blur: number;
+  /** Positive expands the shadow silhouette, negative contracts it. Defaults to 0. */
+  spread?: number;
+  color: Color;
+}
+
+export type Effect = LayerBlurEffect | DropShadowEffect;
+
 /** Fields every node has. An upsert replaces the whole node, so left out fields reset. */
 export interface NodeOptions {
   /** The node moves, fades, hides, and clips with its parent. */
@@ -179,6 +216,10 @@ export interface NodeOptions {
   visible?: boolean;
   /** From 0 to 1. Defaults to 1. */
   opacity?: number;
+  /** W3C blend mode used when compositing this node or group. Defaults to `'normal'`. */
+  blendMode?: BlendMode;
+  /** Post-processing effects applied to this node or group (blur, drop shadow). */
+  effects?: readonly Effect[];
   /** A plain color is a solid paint. */
   fill?: Paint | Color;
   stroke?: Stroke;

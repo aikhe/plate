@@ -3,7 +3,7 @@ use std::collections::HashSet;
 use js_sys::{Object, Reflect};
 use plate_geometry::{ATLAS_WIDTH, GRADIENT_ATLAS_WIDTH};
 use plate_math::{Aabb, Color, Vec2};
-use plate_scene::{Camera, NodeId, ResolvedNode, Scene};
+use plate_scene::{BlendMode, Camera, NodeId, ResolvedNode, Scene};
 use wasm_bindgen::{JsCast, JsValue};
 use web_sys::{
     WebGl2RenderingContext as Gl, WebGlFramebuffer, WebGlUniformLocation, WebGlVertexArrayObject,
@@ -11,7 +11,7 @@ use web_sys::{
 
 use crate::cache_fbo::{Frame, LayerKind, LayerPlanner, LayerTarget, LayerView, Source};
 use crate::canvas::Canvas;
-use crate::draw_list::{BatchKind, ClipMask, DrawCommand, DrawList, Slack};
+use crate::draw_list::{BatchKind, ClipMask, DrawCommand, DrawList, GroupEffect, Slack};
 use crate::geometry_cache::GeometryCache;
 use crate::gl::{create_layout, DataTexture, InstanceBuffer, Program, RendererError};
 use crate::grid::{Grid, GridLevel, GridStyle};
@@ -27,6 +27,7 @@ const BANDS_UNIT: u32 = 1;
 const GRADIENTS_UNIT: u32 = 2;
 const LAYER_UNIT: u32 = 3;
 const IMAGE_UNIT: u32 = 4;
+const BACKDROP_UNIT: u32 = 5;
 
 /// Device pixels around a faded group, for antialiased edges.
 const GROUP_FRINGE: f32 = 2.0;
@@ -466,6 +467,8 @@ struct Gpu {
     gradients: DataTexture<u8>,
     images: ImageStore,
     blit: BlitProgram,
+    blur: BlurProgram,
+    blend: BlendProgram,
     planner: LayerPlanner,
     /// Textures of the planner's layers, by [`LayerKind`].
     layers: [Option<LayerTarget>; 2],
@@ -495,6 +498,25 @@ struct BlitProgram {
     opacity: Option<WebGlUniformLocation>,
 }
 
+struct BlurProgram {
+    program: Program,
+    place: Option<WebGlUniformLocation>,
+    step: Option<WebGlUniformLocation>,
+    offset: Option<WebGlUniformLocation>,
+    uv_bounds: Option<WebGlUniformLocation>,
+    sigma: Option<WebGlUniformLocation>,
+    radius: Option<WebGlUniformLocation>,
+    mode: Option<WebGlUniformLocation>,
+    tint: Option<WebGlUniformLocation>,
+}
+
+struct BlendProgram {
+    program: Program,
+    place: Option<WebGlUniformLocation>,
+    opacity: Option<WebGlUniformLocation>,
+    blend_mode: Option<WebGlUniformLocation>,
+}
+
 /// Group being drawn into its own buffer.
 struct OpenGroup {
     opacity: f32,
@@ -502,6 +524,9 @@ struct OpenGroup {
     area: [i32; 4],
     /// Optional Slug instance whose alpha masks this group before it is copied back.
     clip_mask: Option<usize>,
+    blend_mode: BlendMode,
+    effects_start: usize,
+    effects_len: usize,
 }
 
 impl Gpu {
@@ -512,8 +537,15 @@ impl Gpu {
         let slug = Program::new(gl, &shaders::SLUG)?;
         let image = Program::new(gl, &shaders::IMAGE)?;
         let blit = Program::new(gl, &shaders::BLIT)?;
+        let blur = Program::new(gl, &shaders::BLUR)?;
+        let blend = Program::new(gl, &shaders::BLEND)?;
         image.set_samplers(gl, &[("u_image", IMAGE_UNIT)]);
         blit.set_samplers(gl, &[("u_layer", LAYER_UNIT)]);
+        blur.set_samplers(gl, &[("u_layer", LAYER_UNIT)]);
+        blend.set_samplers(
+            gl,
+            &[("u_layer", LAYER_UNIT), ("u_backdrop", BACKDROP_UNIT)],
+        );
         sdf.set_samplers(gl, &[("u_gradients", GRADIENTS_UNIT)]);
         slug.set_samplers(
             gl,
@@ -553,6 +585,23 @@ impl Gpu {
                 opacity: blit.uniform(gl, "u_opacity"),
                 program: blit,
             },
+            blur: BlurProgram {
+                place: blur.uniform(gl, "u_place"),
+                step: blur.uniform(gl, "u_step"),
+                offset: blur.uniform(gl, "u_offset"),
+                uv_bounds: blur.uniform(gl, "u_uv_bounds"),
+                sigma: blur.uniform(gl, "u_sigma"),
+                radius: blur.uniform(gl, "u_radius"),
+                mode: blur.uniform(gl, "u_mode"),
+                tint: blur.uniform(gl, "u_tint"),
+                program: blur,
+            },
+            blend: BlendProgram {
+                place: blend.uniform(gl, "u_place"),
+                opacity: blend.uniform(gl, "u_opacity"),
+                blend_mode: blend.uniform(gl, "u_blend_mode"),
+                program: blend,
+            },
             planner: LayerPlanner::default(),
             layers: [None, None],
             slices: [None, None, None],
@@ -568,6 +617,8 @@ impl Gpu {
             &self.slug,
             &self.image,
             &self.blit.program,
+            &self.blur.program,
+            &self.blend.program,
         ] {
             gl.delete_program(Some(&program.handle));
         }
@@ -910,12 +961,13 @@ impl Gpu {
                         self.start_group(gl, view, *area, open.len(), needs_stencil)
                     });
                     if let Some(area) = started {
-                        let opacity = group.opacity;
-                        let clip_mask = group.clip_mask;
                         open.push(OpenGroup {
-                            opacity,
+                            opacity: group.opacity,
                             area,
-                            clip_mask,
+                            clip_mask: group.clip_mask,
+                            blend_mode: group.blend_mode,
+                            effects_start: group.effects_start,
+                            effects_len: group.effects_len,
                         });
                     } else {
                         skipped = 1;
@@ -932,8 +984,25 @@ impl Gpu {
                             draw_calls +=
                                 self.apply_group_mask(gl, view, &group, depth, mask_index, target);
                         }
-                        self.bind_level(gl, depth, target);
-                        draw_calls += self.finish_group(gl, view, &group, depth);
+                        if group.effects_len > 0 {
+                            let range =
+                                group.effects_start..group.effects_start + group.effects_len;
+                            draw_calls += self.apply_group_effects(
+                                gl,
+                                view,
+                                &group,
+                                &list.group_effects[range],
+                                depth,
+                                target,
+                            );
+                        }
+                        if group.blend_mode == BlendMode::Normal {
+                            self.bind_level(gl, depth, target);
+                            draw_calls += self.finish_group(gl, view, &group, depth);
+                        } else {
+                            draw_calls +=
+                                self.finish_group_blended(gl, view, &group, depth, target);
+                        }
                         current.0 = UNKNOWN;
                     }
                     continue;
@@ -1057,6 +1126,340 @@ impl Gpu {
         let calls = 1 + self.blit(gl, view, Some(mask_target), place, 1.0);
         gl.blend_func(Gl::ONE, Gl::ONE_MINUS_SRC_ALPHA);
         calls
+    }
+
+    /// Runs a single blur / spread / shadow-tint pass reading `src_depth` and writing `dst_depth`.
+    #[allow(clippy::too_many_arguments)]
+    fn run_blur_pass(
+        &self,
+        gl: &Gl,
+        view: &View<'_>,
+        area: [i32; 4],
+        src_depth: usize,
+        dst_depth: usize,
+        step_px: [f32; 2],
+        offset_px: [f32; 2],
+        sigma_taps: f32,
+        radius_taps: i32,
+        mode: i32,
+        tint: [f32; 4],
+        target: Option<&WebGlFramebuffer>,
+    ) -> u32 {
+        let Some(src) = self.scratch.get(src_depth) else {
+            return 0;
+        };
+        let [sw, sh] = src.size();
+        let (swf, shf) = (sw as f32, sh as f32);
+        let [x, y, w, h] = area;
+        self.bind_level(gl, dst_depth + 1, target);
+        gl.disable(Gl::STENCIL_TEST);
+        gl.disable(Gl::BLEND);
+        gl.enable(Gl::SCISSOR_TEST);
+        gl.scissor(x, y, w, h);
+        gl.clear_color(0.0, 0.0, 0.0, 0.0);
+        gl.clear(Gl::COLOR_BUFFER_BIT);
+
+        view.apply(gl, &self.blur.program);
+        let place = [0.0, (view.height - sh) as f32, swf, shf];
+        gl.uniform4f(
+            self.blur.place.as_ref(),
+            place[0],
+            place[1],
+            place[2],
+            place[3],
+        );
+        gl.uniform2f(self.blur.step.as_ref(), step_px[0] / swf, step_px[1] / shf);
+        // Screen Y increases downward while texture V increases upward.
+        gl.uniform2f(
+            self.blur.offset.as_ref(),
+            -offset_px[0] / swf,
+            offset_px[1] / shf,
+        );
+        gl.uniform4f(
+            self.blur.uv_bounds.as_ref(),
+            x as f32 / swf,
+            y as f32 / shf,
+            (x + w) as f32 / swf,
+            (y + h) as f32 / shf,
+        );
+        gl.uniform1f(self.blur.sigma.as_ref(), sigma_taps);
+        gl.uniform1i(self.blur.radius.as_ref(), radius_taps);
+        gl.uniform1i(self.blur.mode.as_ref(), mode);
+        gl.uniform4f(self.blur.tint.as_ref(), tint[0], tint[1], tint[2], tint[3]);
+        gl.active_texture(Gl::TEXTURE0 + LAYER_UNIT);
+        gl.bind_texture(Gl::TEXTURE_2D, Some(&src.texture));
+        gl.bind_vertex_array(Some(&self.no_attributes));
+        gl.draw_arrays(Gl::TRIANGLE_STRIP, 0, 4);
+        gl.enable(Gl::BLEND);
+        gl.blend_func(Gl::ONE, Gl::ONE_MINUS_SRC_ALPHA);
+        1
+    }
+
+    /// Applies layer blur and drop-shadow effects in place on `scratch[depth]`.
+    fn apply_group_effects(
+        &mut self,
+        gl: &Gl,
+        view: &View<'_>,
+        group: &OpenGroup,
+        effects: &[GroupEffect],
+        depth: usize,
+        target: Option<&WebGlFramebuffer>,
+    ) -> u32 {
+        let scale = view.camera.pixel_scale();
+        let size = [view.width, view.height];
+        let mut draw_calls = 0;
+        let tmp_a = depth + 1;
+        let tmp_b = depth + 2;
+
+        for &effect in effects {
+            match effect {
+                GroupEffect::LayerBlur { radius } => {
+                    let sigma_px = radius * scale;
+                    if sigma_px <= 0.05 {
+                        continue;
+                    }
+                    gl.active_texture(Gl::TEXTURE0 + LAYER_UNIT);
+                    if self.scratch.reserve(gl, tmp_a, size, false).is_err() {
+                        continue;
+                    }
+                    let stride = (sigma_px / 10.0).ceil().max(1.0);
+                    let sigma_taps = sigma_px / stride;
+                    let taps = ((sigma_taps * 3.0).ceil() as i32).clamp(1, 32);
+                    draw_calls += self.run_blur_pass(
+                        gl,
+                        view,
+                        group.area,
+                        depth,
+                        tmp_a,
+                        [stride, 0.0],
+                        [0.0, 0.0],
+                        sigma_taps,
+                        taps,
+                        0,
+                        [0.0; 4],
+                        target,
+                    );
+                    draw_calls += self.run_blur_pass(
+                        gl,
+                        view,
+                        group.area,
+                        tmp_a,
+                        depth,
+                        [0.0, stride],
+                        [0.0, 0.0],
+                        sigma_taps,
+                        taps,
+                        0,
+                        [0.0; 4],
+                        target,
+                    );
+                }
+                GroupEffect::DropShadow {
+                    dx,
+                    dy,
+                    blur,
+                    spread,
+                    color,
+                } => {
+                    gl.active_texture(Gl::TEXTURE0 + LAYER_UNIT);
+                    if self.scratch.reserve(gl, tmp_a, size, false).is_err()
+                        || self.scratch.reserve(gl, tmp_b, size, false).is_err()
+                    {
+                        continue;
+                    }
+                    let mut offset = [dx * scale, dy * scale];
+                    let sigma_px = blur.max(0.0) * scale;
+                    let spread_px = spread * scale;
+                    let tint_color = color.premultiplied();
+                    let tint = [tint_color.r, tint_color.g, tint_color.b, tint_color.a];
+
+                    let mut src = depth;
+                    if spread_px.abs() >= 0.5 {
+                        let taps = (spread_px.abs().ceil() as i32).clamp(1, 32);
+                        let stride = (spread_px.abs() / taps as f32).max(1.0);
+                        let sign = if spread_px >= 0.0 { 1.0 } else { -1.0 };
+                        draw_calls += self.run_blur_pass(
+                            gl,
+                            view,
+                            group.area,
+                            src,
+                            tmp_a,
+                            [stride, 0.0],
+                            offset,
+                            0.0,
+                            taps,
+                            2,
+                            [sign, 0.0, 0.0, 0.0],
+                            target,
+                        );
+                        offset = [0.0, 0.0];
+                        draw_calls += self.run_blur_pass(
+                            gl,
+                            view,
+                            group.area,
+                            tmp_a,
+                            tmp_b,
+                            [0.0, stride],
+                            [0.0, 0.0],
+                            0.0,
+                            taps,
+                            2,
+                            [sign, 0.0, 0.0, 0.0],
+                            target,
+                        );
+                        src = tmp_b;
+                    }
+
+                    let shadow_depth = if sigma_px > 0.05 {
+                        let stride = (sigma_px / 10.0).ceil().max(1.0);
+                        let sigma_taps = sigma_px / stride;
+                        let taps = ((sigma_taps * 3.0).ceil() as i32).clamp(1, 32);
+                        draw_calls += self.run_blur_pass(
+                            gl,
+                            view,
+                            group.area,
+                            src,
+                            tmp_a,
+                            [stride, 0.0],
+                            offset,
+                            sigma_taps,
+                            taps,
+                            0,
+                            [0.0; 4],
+                            target,
+                        );
+                        draw_calls += self.run_blur_pass(
+                            gl,
+                            view,
+                            group.area,
+                            tmp_a,
+                            tmp_b,
+                            [0.0, stride],
+                            [0.0, 0.0],
+                            sigma_taps,
+                            taps,
+                            1,
+                            tint,
+                            target,
+                        );
+                        tmp_b
+                    } else {
+                        draw_calls += self.run_blur_pass(
+                            gl,
+                            view,
+                            group.area,
+                            src,
+                            tmp_a,
+                            [0.0, 0.0],
+                            offset,
+                            0.0,
+                            0,
+                            1,
+                            tint,
+                            target,
+                        );
+                        tmp_a
+                    };
+
+                    // Composite the shadow behind the shape (`destination-over`).
+                    if let Some(shadow) = self.scratch.get(shadow_depth) {
+                        self.bind_level(gl, depth + 1, target);
+                        let [x, y, w, h] = group.area;
+                        gl.disable(Gl::STENCIL_TEST);
+                        gl.enable(Gl::SCISSOR_TEST);
+                        gl.scissor(x, y, w, h);
+                        gl.enable(Gl::BLEND);
+                        gl.blend_func(Gl::ONE_MINUS_DST_ALPHA, Gl::ONE);
+                        let [sw, sh] = shadow.size();
+                        let place = [0.0, (view.height - sh) as f32, sw as f32, sh as f32];
+                        draw_calls += self.blit(gl, view, Some(shadow), place, 1.0);
+                        gl.blend_func(Gl::ONE, Gl::ONE_MINUS_SRC_ALPHA);
+                    }
+                }
+            }
+        }
+        draw_calls
+    }
+
+    /// Copies the destination area into a temporary backdrop buffer and composites `scratch[depth]`
+    /// onto the parent framebuffer using W3C `blend_mode`.
+    fn finish_group_blended(
+        &mut self,
+        gl: &Gl,
+        view: &View<'_>,
+        group: &OpenGroup,
+        depth: usize,
+        target: Option<&WebGlFramebuffer>,
+    ) -> u32 {
+        let backdrop_depth = depth + 1;
+        gl.active_texture(Gl::TEXTURE0 + LAYER_UNIT);
+        if self
+            .scratch
+            .reserve(gl, backdrop_depth, [view.width, view.height], false)
+            .is_err()
+        {
+            self.bind_level(gl, depth, target);
+            return self.finish_group(gl, view, group, depth);
+        }
+        let parent_fb = depth
+            .checked_sub(1)
+            .and_then(|above| self.scratch.get(above))
+            .map_or(target, |scratch| Some(&scratch.framebuffer));
+        let (Some(src), Some(backdrop)) =
+            (self.scratch.get(depth), self.scratch.get(backdrop_depth))
+        else {
+            self.bind_level(gl, depth, target);
+            return 0;
+        };
+
+        let [x, y, w, h] = group.area;
+        gl.disable(Gl::STENCIL_TEST);
+        gl.enable(Gl::SCISSOR_TEST);
+        gl.scissor(x, y, w, h);
+
+        // Hardware blit of only `group.area` from parent framebuffer into `backdrop`.
+        gl.bind_framebuffer(Gl::READ_FRAMEBUFFER, parent_fb);
+        gl.bind_framebuffer(Gl::DRAW_FRAMEBUFFER, Some(&backdrop.framebuffer));
+        gl.blit_framebuffer(
+            x,
+            y,
+            x + w,
+            y + h,
+            x,
+            y,
+            x + w,
+            y + h,
+            Gl::COLOR_BUFFER_BIT,
+            Gl::NEAREST,
+        );
+        gl.bind_framebuffer(Gl::READ_FRAMEBUFFER, None);
+        gl.bind_framebuffer(Gl::FRAMEBUFFER, parent_fb);
+
+        gl.disable(Gl::BLEND);
+        view.apply(gl, &self.blend.program);
+        let [sw, sh] = src.size();
+        let place = [0.0, (view.height - sh) as f32, sw as f32, sh as f32];
+        gl.uniform4f(
+            self.blend.place.as_ref(),
+            place[0],
+            place[1],
+            place[2],
+            place[3],
+        );
+        gl.uniform1f(self.blend.opacity.as_ref(), group.opacity);
+        gl.uniform1i(
+            self.blend.blend_mode.as_ref(),
+            i32::from(group.blend_mode as u8),
+        );
+        gl.active_texture(Gl::TEXTURE0 + LAYER_UNIT);
+        gl.bind_texture(Gl::TEXTURE_2D, Some(&src.texture));
+        gl.active_texture(Gl::TEXTURE0 + BACKDROP_UNIT);
+        gl.bind_texture(Gl::TEXTURE_2D, Some(&backdrop.texture));
+        gl.bind_vertex_array(Some(&self.no_attributes));
+        gl.draw_arrays(Gl::TRIANGLE_STRIP, 0, 4);
+        gl.enable(Gl::BLEND);
+        gl.blend_func(Gl::ONE, Gl::ONE_MINUS_SRC_ALPHA);
+        1
     }
 
     /// Copies a scratch buffer to the bound framebuffer. Returns the number of draw calls.

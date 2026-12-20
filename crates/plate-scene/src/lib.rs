@@ -19,6 +19,6 @@ pub use scene::{Change, ResolvedNode, Scene};
 pub use shape::Shape;
 pub use spatial_index::SpatialIndex;
 pub use style::{
-    FillRule, GradientStop, LinearGradient, Paint, RadialGradient, Stroke, StrokeCap, StrokeJoin,
-    StrokePosition,
+    BlendMode, Effect, FillRule, GradientStop, LinearGradient, Paint, RadialGradient, Stroke,
+    StrokeCap, StrokeJoin, StrokePosition,
 };

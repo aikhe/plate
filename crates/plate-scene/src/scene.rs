@@ -282,11 +282,14 @@ impl Scene {
         }
         let outline_changed = old.shape != node.shape
             || old.clip_path != node.clip_path
+            || old.effects != node.effects
             || !same_outline(old.stroke.as_ref(), node.stroke.as_ref());
         let structure_changed =
             old.parent != node.parent || old.z_order != node.z_order || old.visible != node.visible;
-        let style_changed =
-            old.opacity != node.opacity || old.fill != node.fill || old.stroke != node.stroke;
+        let style_changed = old.opacity != node.opacity
+            || old.fill != node.fill
+            || old.stroke != node.stroke
+            || old.blend_mode != node.blend_mode;
         let change = if outline_changed {
             Change::Geometry
         } else if style_changed || structure_changed {

@@ -3,8 +3,10 @@
 import {
   Affine2D,
   parseColor,
+  type BlendMode,
   type Color,
   type CornerRadius,
+  type Effect,
   type EllipseOptions,
   type FrameOptions,
   type GradientStop,
@@ -46,8 +48,27 @@ const PAINT_KIND = { solid: 0, linear: 1, radial: 2 } as const;
 const STROKE_POSITION = { center: 0, inside: 1, outside: 2 } as const;
 const STROKE_JOIN = { miter: 0, round: 1, bevel: 2 } as const;
 const STROKE_CAP = { butt: 0, round: 1, square: 2 } as const;
+const BLEND_MODE: Record<BlendMode, number> = {
+  normal: 0,
+  multiply: 1,
+  screen: 2,
+  overlay: 3,
+  darken: 4,
+  lighten: 5,
+  'color-dodge': 6,
+  'color-burn': 7,
+  'hard-light': 8,
+  'soft-light': 9,
+  difference: 10,
+  exclusion: 11,
+  hue: 12,
+  saturation: 13,
+  color: 14,
+  luminosity: 15,
+};
 
 const UPSERT_BYTES = 28;
+const MAX_U8 = 0xff;
 const MAX_U16 = 0xffff;
 const MAX_U32 = 0xffff_ffff;
 
@@ -168,14 +189,19 @@ export class BatchBuilder {
       transform = Affine2D.identity(),
       visible = true,
       opacity = 1,
+      blendMode = 'normal',
     } = options;
     // Everything that can throw comes before the first write.
     checkId(id);
     if (parent !== undefined) checkId(parent);
     const fill = options.fill === undefined ? [] : encodePaint(options.fill);
     const stroke = options.stroke ? encodeStroke(options.stroke) : [];
+    const effects = options.effects ? encodeEffects(options.effects) : [];
     if (fill.length > MAX_U16 || stroke.length > MAX_U16) {
       throw new RangeError('A paint has too many stops, or a stroke has too many dashes');
+    }
+    if (effects.length > MAX_U8) {
+      throw new RangeError('A node has too many effects');
     }
 
     const at = this.#reserveOps(UPSERT_BYTES);
@@ -183,6 +209,8 @@ export class BatchBuilder {
     this.#ops.setUint8(at + 1, shapeFlags | (visible ? NodeFlag.Visible : 0));
     this.#ops.setUint16(at + 2, fill.length, true);
     this.#ops.setUint16(at + 4, stroke.length, true);
+    this.#ops.setUint8(at + 6, BLEND_MODE[blendMode]);
+    this.#ops.setUint8(at + 7, effects.length);
     this.#ops.setInt32(at + 8, zOrder, true);
     this.#setId(at + 12, id);
     this.#setId(at + 20, parent ?? 0);
@@ -192,6 +220,7 @@ export class BatchBuilder {
     this.#pushFloats(geometry);
     this.#pushFloats(fill);
     this.#pushFloats(stroke);
+    this.#pushFloats(effects);
     return this;
   }
 
@@ -291,4 +320,23 @@ function encodeStroke(stroke: Stroke): number[] {
     ...dashArray,
     ...encodePaint(stroke.paint),
   ];
+}
+
+function encodeEffects(effects: readonly Effect[]): number[] {
+  const out: number[] = [];
+  for (const effect of effects) {
+    if (effect.type === 'layer-blur') {
+      out.push(0, effect.radius);
+    } else {
+      out.push(
+        1,
+        effect.dx,
+        effect.dy,
+        effect.blur,
+        effect.spread ?? 0,
+        ...parseColor(effect.color),
+      );
+    }
+  }
+  return out;
 }

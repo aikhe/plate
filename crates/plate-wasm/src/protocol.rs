@@ -32,7 +32,8 @@
 //! 1       u8    flags
 //! 2       u16   fill_len      floats in the fill, 0 for no fill
 //! 4       u16   stroke_len    floats in the stroke, 0 for no stroke
-//! 6       u16   reserved      write 0
+//! 6       u8    blend_mode    0 normal .. 15 luminosity
+//! 7       u8    effects_len   floats in effects, 0 for no effects
 //! 8       i32   z_order
 //! 12      u32   id            low 32 bits
 //! 16      u32   id            high bits
@@ -110,8 +111,8 @@ use std::fmt;
 
 use plate_math::{Affine2D, Color, Vec2};
 use plate_scene::{
-    FillRule, GradientStop, LinearGradient, NodeId, Paint, PathBuilder, PathData, RadialGradient,
-    SceneNode, Shape, Stroke, StrokeCap, StrokeJoin, StrokePosition,
+    BlendMode, Effect, FillRule, GradientStop, LinearGradient, NodeId, Paint, PathBuilder,
+    PathData, RadialGradient, SceneNode, Shape, Stroke, StrokeCap, StrokeJoin, StrokePosition,
 };
 
 pub const OP_UPSERT_FRAME: u8 = 1;
@@ -158,6 +159,8 @@ pub enum InputError {
     PathCoordinates,
     Paint,
     Stroke,
+    BlendMode(u8),
+    Effect,
 }
 
 impl fmt::Display for InputError {
@@ -174,6 +177,8 @@ impl fmt::Display for InputError {
             Self::PathCoordinates => f.write_str("path coordinates do not match its commands"),
             Self::Paint => f.write_str("malformed paint"),
             Self::Stroke => f.write_str("malformed stroke"),
+            Self::BlendMode(code) => write!(f, "unknown blend mode {code}"),
+            Self::Effect => f.write_str("malformed effect"),
         }
     }
 }
@@ -446,6 +451,36 @@ fn decode_choice(value: f32) -> Option<u8> {
     (0..=2u8).find(|code| f32::from(*code) == value)
 }
 
+pub fn decode_effects(mut floats: &[f32]) -> Result<Vec<Effect>, InputError> {
+    let mut effects = Vec::new();
+    while let Some((kind, rest)) = floats.split_first() {
+        match decode_choice(*kind) {
+            Some(0) => {
+                let [radius, tail @ ..] = rest else {
+                    return Err(InputError::Effect);
+                };
+                effects.push(Effect::LayerBlur { radius: *radius });
+                floats = tail;
+            }
+            Some(1) => {
+                let [dx, dy, blur, spread, r, g, b, a, tail @ ..] = rest else {
+                    return Err(InputError::Effect);
+                };
+                effects.push(Effect::DropShadow {
+                    dx: *dx,
+                    dy: *dy,
+                    blur: *blur,
+                    spread: *spread,
+                    color: Color::new(*r, *g, *b, *a),
+                });
+                floats = tail;
+            }
+            _ => return Err(InputError::Effect),
+        }
+    }
+    Ok(effects)
+}
+
 /// What is left of both streams.
 struct Reader<'a> {
     ops: &'a [u8],
@@ -471,8 +506,10 @@ impl<'a> Reader<'a> {
     }
 
     fn upsert(&mut self, opcode: u8, flags: u8, fill_len: usize) -> Result<Command, InputError> {
-        let [low, high, ..] = self.bytes::<4>()?;
+        let [low, high, blend_code, effects_len] = self.bytes::<4>()?;
         let stroke_len = u16::from_le_bytes([low, high]).into();
+        let blend_mode =
+            BlendMode::from_code(blend_code).ok_or(InputError::BlendMode(blend_code))?;
         let z_order = i32::from_le_bytes(self.bytes()?);
         let id = decode_id(self.u64()?)?;
         let parent = decode_parent(self.u64()?)?;
@@ -515,8 +552,11 @@ impl<'a> Reader<'a> {
             fill: self.take_floats(fill_len)?,
             stroke: self.take_floats(stroke_len)?,
         };
+        let effects = decode_effects(self.take_floats(usize::from(effects_len))?)?;
         let mut decoded = node.decode(shape)?;
         decoded.clip_path = clip_path;
+        decoded.blend_mode = blend_mode;
+        decoded.effects = effects;
         Ok(Command::Upsert(id, decoded))
     }
 
