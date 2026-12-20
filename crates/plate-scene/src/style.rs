@@ -89,6 +89,11 @@ pub struct Stroke {
     pub join: StrokeJoin,
     pub cap: StrokeCap,
     pub miter_limit: f32,
+    /// Lengths of dashes and the gaps after them, in local units. Repeats along each subpath, twice
+    /// over if odd, like SVG. Empty or invalid lists make a solid stroke.
+    pub dash_array: Vec<f32>,
+    /// How far into the dashes a subpath starts.
+    pub dash_offset: f32,
 }
 
 impl Stroke {
@@ -101,6 +106,8 @@ impl Stroke {
             join: StrokeJoin::default(),
             cap: StrokeCap::default(),
             miter_limit: 4.0,
+            dash_array: Vec::new(),
+            dash_offset: 0.0,
         }
     }
 
@@ -111,6 +118,24 @@ impl Stroke {
             && self.join == other.join
             && self.cap == other.cap
             && self.miter_limit == other.miter_limit
+            && self.dash_array == other.dash_array
+            && self.dash_offset == other.dash_offset
+    }
+
+    /// Checks if the stroke has gaps. False for lists SVG calls invalid: those with a negative
+    /// length, or without any length at all.
+    pub fn is_dashed(&self) -> bool {
+        let lengths = &self.dash_array;
+        // In a list that runs twice, every length becomes a gap once.
+        let step = 2 - lengths.len() % 2;
+        lengths
+            .iter()
+            .all(|length| (0.0..f32::MAX).contains(length))
+            && lengths
+                .iter()
+                .skip(step - 1)
+                .step_by(step)
+                .any(|gap| *gap > 0.0)
     }
 
     /// Signed distance from a closed outline to the middle of the stroke. Negative is inside.

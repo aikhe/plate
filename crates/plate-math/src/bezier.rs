@@ -1,4 +1,4 @@
-use crate::{Aabb, Vec2};
+use crate::{Aabb, Affine2D, Vec2};
 
 /// Set in [`root_code`] when the first root counts. Y is decreasing there.
 pub const ROOT_FIRST: u32 = 0x0001;
@@ -66,6 +66,63 @@ impl QuadBezier {
         )
     }
 
+    /// The part between two parameters.
+    #[must_use]
+    pub fn between(&self, t0: f32, t1: f32) -> Self {
+        let control = self
+            .p0
+            .lerp(self.p1, t0)
+            .lerp(self.p1.lerp(self.p2, t0), t1);
+        Self::new(self.eval(t0), control, self.eval(t1))
+    }
+
+    /// Unit direction of travel. Falls back to the chord where a control point sits on an endpoint.
+    pub fn tangent(&self, t: f32) -> Vec2 {
+        let derivative = (self.p1 - self.p0).lerp(self.p2 - self.p1, t);
+        let chord = self.p2 - self.p0;
+        if derivative.length_sq() > chord.length_sq() * 1e-10 {
+            derivative.normalize()
+        } else {
+            chord.normalize()
+        }
+    }
+
+    pub fn length(&self) -> f64 {
+        ArcLength::new(self).until(1.0)
+    }
+
+    /// Parameter of the point `length` along the curve.
+    pub fn param_at_length(&self, length: f64) -> f32 {
+        const ITERATIONS: u8 = 32;
+
+        let arc = ArcLength::new(self);
+        let total = arc.until(1.0);
+        if length <= 0.0 || length >= total {
+            return if length <= 0.0 { 0.0 } else { 1.0 };
+        }
+        // Newton's method, halving the range instead whenever it would leave it.
+        let (mut low, mut high) = (0.0, 1.0);
+        let mut t = length / total;
+        for _ in 0..ITERATIONS {
+            let error = arc.until(t) - length;
+            if error.abs() <= total * 1e-9 {
+                break;
+            }
+            if error > 0.0 {
+                high = t;
+            } else {
+                low = t;
+            }
+            let next = t - error / arc.speed(t);
+            t = if next > low && next < high {
+                next
+            } else {
+                (low + high) * 0.5
+            };
+        }
+        t as f32
+    }
+
     /// Tight bounds of the curve, not of its control points.
     pub fn bounds(&self) -> Aabb {
         let denominator = self.p0 - self.p1 * 2.0 + self.p2;
@@ -81,6 +138,13 @@ impl QuadBezier {
     #[must_use]
     pub fn translate(&self, offset: Vec2) -> Self {
         Self::new(self.p0 + offset, self.p1 + offset, self.p2 + offset)
+    }
+
+    /// Maps every point. Affine transforms keep quadratics exact.
+    #[must_use]
+    pub fn transform(&self, transform: &Affine2D) -> Self {
+        let [p0, p1, p2] = [self.p0, self.p1, self.p2].map(|p| transform.transform_point(p));
+        Self::new(p0, p1, p2)
     }
 
     /// Swaps X and Y, turning a vertical ray problem into a horizontal one.
@@ -122,6 +186,11 @@ impl QuadBezier {
 
     /// Distance from a point to the closest point on the curve.
     pub fn distance(&self, point: Vec2) -> f32 {
+        self.eval(self.nearest(point)).distance(point)
+    }
+
+    /// Parameter of the closest point on the curve.
+    pub fn nearest(&self, point: Vec2) -> f32 {
         const SAMPLES: u8 = 16;
         const REFINEMENTS: u8 = 24;
 
@@ -141,9 +210,71 @@ impl QuadBezier {
                 low += third;
             }
         }
-        distance_sq((low + high) * 0.5)
-            .min(distance_sq(nearest))
-            .sqrt()
+        [(low + high) * 0.5, low, high]
+            .into_iter()
+            .min_by(|a, b| distance_sq(*a).total_cmp(&distance_sq(*b)))
+            .unwrap_or(nearest)
+    }
+}
+
+/// Arc length of a quadratic in closed form. Its speed is `scale * sqrt(u * u + spread)`, where `u`
+/// is the parameter counted from the curve's sharpest point.
+struct ArcLength {
+    scale: f64,
+    origin: f64,
+    spread: f64,
+}
+
+impl ArcLength {
+    fn new(curve: &QuadBezier) -> Self {
+        let delta = |from: Vec2, to: Vec2| {
+            [
+                f64::from(to.x) - f64::from(from.x),
+                f64::from(to.y) - f64::from(from.y),
+            ]
+        };
+        let (d0, d1) = (delta(curve.p0, curve.p1), delta(curve.p1, curve.p2));
+        let bend = [d1[0] - d0[0], d1[1] - d0[1]];
+        let bend_sq = bend[0] * bend[0] + bend[1] * bend[1];
+        let speed_sq = d0[0] * d0[0] + d0[1] * d0[1];
+        // Nearly straight and even curves have their sharpest point too far away to count from.
+        if bend_sq <= speed_sq * 1e-8 {
+            return Self {
+                scale: f64::from(curve.p0.distance(curve.p2)),
+                origin: 0.0,
+                spread: f64::INFINITY,
+            };
+        }
+        let cross = d0[0] * bend[1] - d0[1] * bend[0];
+        Self {
+            scale: 2.0 * bend_sq.sqrt(),
+            origin: (d0[0] * bend[0] + d0[1] * bend[1]) / bend_sq,
+            spread: (cross / bend_sq).powi(2),
+        }
+    }
+
+    fn speed(&self, t: f64) -> f64 {
+        if self.spread.is_infinite() {
+            return self.scale;
+        }
+        let u = t + self.origin;
+        self.scale * (u * u + self.spread).sqrt()
+    }
+
+    /// Length between the start and `t`.
+    fn until(&self, t: f64) -> f64 {
+        if self.spread.is_infinite() {
+            return self.scale * t;
+        }
+        let antiderivative = |u: f64| {
+            let bent = if self.spread > 0.0 {
+                self.spread * (u / self.spread.sqrt()).asinh()
+            } else {
+                0.0
+            };
+            (u * (u * u + self.spread).sqrt() + bent) * 0.5
+        };
+        self.scale * (antiderivative(t + self.origin) - antiderivative(self.origin))
     }
 }
 
@@ -289,6 +420,46 @@ mod tests {
         let (left, right) = cubic.split(0.3);
         assert_eq!(left.p3, right.p0);
         assert!(right.eval(0.5).distance(cubic.eval(0.65)) < 1e-5);
+    }
+
+    #[test]
+    fn lengths_match_sampling() {
+        let curves = [
+            QuadBezier::new(v(0.0, 0.0), v(50.0, 100.0), v(100.0, 0.0)),
+            QuadBezier::from_line(v(1000.0, 5.0), v(1030.0, 45.0)),
+            // Uneven speed, a sharp turn, a fold, and a handle on an endpoint.
+            QuadBezier::new(v(0.0, 0.0), v(10.0, 0.0), v(100.0, 0.0)),
+            QuadBezier::new(v(0.0, 0.0), v(80.0, 1.0), v(0.0, 2.0)),
+            QuadBezier::new(v(0.0, 0.0), v(80.0, 0.0), v(10.0, 0.0)),
+            QuadBezier::new(v(0.0, 0.0), v(0.0, 0.0), v(40.0, 20.0)),
+        ];
+        for curve in curves {
+            let sampled = |until: f32| -> f64 {
+                let at = |i: u16| curve.eval(until * f32::from(i) / 2000.0);
+                (0..2000)
+                    .map(|i| f64::from(at(i).distance(at(i + 1))))
+                    .sum()
+            };
+            let total = curve.length();
+            assert!((total - sampled(1.0)).abs() < 0.02, "{curve:?}: {total}");
+            for share in [0.1, 0.5, 0.9] {
+                let t = curve.param_at_length(total * share);
+                let error = sampled(t) - total * share;
+                assert!(error.abs() < 0.02, "{curve:?} at {share}: {error}");
+            }
+        }
+        let point = QuadBezier::from_line(v(3.0, 3.0), v(3.0, 3.0));
+        assert_eq!((point.length(), point.param_at_length(1.0)), (0.0, 1.0));
+    }
+
+    #[test]
+    fn parts_of_a_curve_stay_on_it() {
+        let curve = QuadBezier::new(v(0.0, 0.0), v(50.0, 100.0), v(100.0, 0.0));
+        let part = curve.between(0.2, 0.7);
+        for t in [0.0, 0.3, 1.0] {
+            assert!(part.eval(t).distance(curve.eval(0.2 + 0.5 * t)) < 1e-4);
+        }
+        assert!(part.tangent(1.0).distance(curve.tangent(0.7)) < 1e-5);
     }
 
     #[test]

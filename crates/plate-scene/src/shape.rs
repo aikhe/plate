@@ -1,3 +1,5 @@
+use std::borrow::Cow;
+
 use plate_math::{Aabb, Color, Vec2};
 
 use crate::PathData;
@@ -61,6 +63,27 @@ impl Shape {
             },
             Self::Path(path) => path.bounds(),
             Self::Group => Aabb::EMPTY,
+        }
+    }
+
+    /// The shape as a path, which starts and turns like the same shape in SVG. Images and groups have
+    /// none.
+    pub fn outline(&self) -> Option<Cow<'_, PathData>> {
+        match self {
+            Self::Rect {
+                width,
+                height,
+                radii,
+            }
+            | Self::Frame {
+                width,
+                height,
+                radii,
+                ..
+            } => Some(Cow::Owned(PathData::rounded_rect(*width, *height, *radii))),
+            Self::Ellipse { rx, ry } => Some(Cow::Owned(PathData::ellipse(*rx, *ry))),
+            Self::Path(path) => Some(Cow::Borrowed(path)),
+            Self::Image { .. } | Self::Group => None,
         }
     }
 

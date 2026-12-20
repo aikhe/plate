@@ -168,7 +168,7 @@ export class BatchBuilder {
     const fill = options.fill === undefined ? [] : encodePaint(options.fill);
     const stroke = options.stroke ? encodeStroke(options.stroke) : [];
     if (fill.length > MAX_U16 || stroke.length > MAX_U16) {
-      throw new RangeError('Gradient has too many stops');
+      throw new RangeError('A paint has too many stops, or a stroke has too many dashes');
     }
 
     const at = this.#reserveOps(UPSERT_BYTES);
@@ -264,13 +264,24 @@ function encodeGradient(
 }
 
 function encodeStroke(stroke: Stroke): number[] {
-  const { width, position = 'center', join = 'miter', cap = 'butt', miterLimit = 4 } = stroke;
+  const {
+    width,
+    position = 'center',
+    join = 'miter',
+    cap = 'butt',
+    miterLimit = 4,
+    dashArray = [],
+    dashOffset = 0,
+  } = stroke;
   return [
     width,
     STROKE_POSITION[position],
     STROKE_JOIN[join],
     STROKE_CAP[cap],
     miterLimit,
+    dashOffset,
+    dashArray.length,
+    ...dashArray,
     ...encodePaint(stroke.paint),
   ];
 }

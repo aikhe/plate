@@ -149,6 +149,13 @@ export interface Stroke {
   cap?: StrokeCap;
   /** Defaults to 4. */
   miterLimit?: number;
+  /**
+   * Lengths of dashes and the gaps after them, along the outline, like SVG `stroke-dasharray`. Odd
+   * lists run twice. Empty lists, the default, and ones with negative lengths make a solid stroke.
+   */
+  dashArray?: readonly number[];
+  /** How far into the dashes the outline starts. May be negative. Defaults to 0. */
+  dashOffset?: number;
 }
 
 /** Encoded path. Make one with `PathBuilder` or `parseSvgPath`. */

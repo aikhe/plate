@@ -14,6 +14,8 @@ const MAX_SPLIT_DEPTH: u8 = 10;
 /// `Inside` and `Outside` strokes extend to one side of the outline. An inside stroke wider than
 /// the shape itself comes out the other side, so clip it to the fill if that matters. Open
 /// subpaths are always centered.
+///
+/// Dashes follow the length of the outline itself, whatever side the stroke is on.
 pub fn stroke_to_quads(path: &PathData, stroke: &Stroke, tolerance: f32) -> Vec<QuadBezier> {
     if !stroke.width.is_finite() || stroke.width <= 0.0 {
         return Vec::new();
@@ -24,9 +26,16 @@ pub fn stroke_to_quads(path: &PathData, stroke: &Stroke, tolerance: f32) -> Vec<
         StrokePosition::Inside | StrokePosition::Outside => path.to_quad_beziers(tolerance),
     };
 
-    let mut out = Vec::new();
+    let mut expander = Expander {
+        out: Vec::new(),
+        left: 0.0,
+        right: 0.0,
+        tolerance,
+        open_edge: None,
+    };
     for contour in path.contours(tolerance) {
-        let (left, right) = if stroke.position == StrokePosition::Center || !contour.closed {
+        let is_centered = stroke.position == StrokePosition::Center || !contour.closed;
+        (expander.left, expander.right) = if is_centered {
             (stroke.width * 0.5, stroke.width * 0.5)
         } else {
             let inside = stroke.position == StrokePosition::Inside;
@@ -36,17 +45,11 @@ pub fn stroke_to_quads(path: &PathData, stroke: &Stroke, tolerance: f32) -> Vec<
                 (0.0, stroke.width)
             }
         };
-        let mut expander = Expander {
-            out,
-            left,
-            right,
-            tolerance,
-            open_edge: None,
-        };
-        expander.contour(&contour, stroke);
-        out = expander.out;
+        for dash in contour.dashes(stroke) {
+            expander.contour(&dash, stroke);
+        }
     }
-    out
+    expander.out
 }
 
 /// Builds the pieces of one contour. Left is the +90 degree side of the direction of travel.
@@ -67,10 +70,10 @@ impl Expander {
         }
 
         let (Some(first), Some(last)) = (segments.first(), segments.last()) else {
-            // A subpath without length still shows its caps, as in SVG.
-            if self.left == self.right {
-                self.cap(contour.start, Vec2::new(-1.0, 0.0), stroke.cap);
-                self.cap(contour.start, Vec2::new(1.0, 0.0), stroke.cap);
+            // Subpaths and dashes without length still show their caps, as in SVG. Closed ones have no
+            // side to be on.
+            if !contour.closed || self.left == self.right {
+                self.caps([contour.start; 2], [contour.direction; 2], stroke.cap);
             }
             return;
         };
@@ -86,19 +89,22 @@ impl Expander {
         if contour.closed {
             self.corner(last, first, stroke);
         } else {
-            self.cap(first.p0, -tangent(first, 0.0), stroke.cap);
-            self.cap(last.p2, tangent(last, 1.0), stroke.cap);
+            self.caps(
+                [first.p0, last.p2],
+                [first.tangent(0.0), last.tangent(1.0)],
+                stroke.cap,
+            );
         }
     }
 
     /// Outlines the part of a curve between `t0` and `t1`, splitting until offsets are accurate.
     fn curve(&mut self, curve: &QuadBezier, t0: f32, t1: f32, depth: u8) {
-        let (start, end) = (curve.eval(t0), curve.eval(t1));
-        let control = curve
-            .p0
-            .lerp(curve.p1, t0)
-            .lerp(curve.p1.lerp(curve.p2, t0), t1);
-        let (dir0, dir1) = (tangent(curve, t0), tangent(curve, t1));
+        let QuadBezier {
+            p0: start,
+            p1: control,
+            p2: end,
+        } = curve.between(t0, t1);
+        let (dir0, dir1) = (curve.tangent(t0), curve.tangent(t1));
         let middle = (t0 + t1) * 0.5;
         let turn = dir0.cross(dir1).atan2(dir0.dot(dir1)).abs();
 
@@ -117,7 +123,7 @@ impl Expander {
         let folds = [left, right]
             .iter()
             .any(|side| (side.p1 - side.p0).dot(dir0) < 0.0 || (side.p2 - side.p1).dot(dir1) < 0.0);
-        let normal = tangent(curve, middle).perp();
+        let normal = curve.tangent(middle).perp();
         let error = |side: QuadBezier, distance: f32| {
             let exact = curve.eval(middle) + normal * distance;
             (side.eval(0.5) - exact).dot(normal).abs()
@@ -163,7 +169,7 @@ impl Expander {
 
     /// Joins two neighboring segments in the stroke's own style.
     fn corner(&mut self, from: &QuadBezier, to: &QuadBezier, stroke: &Stroke) {
-        let (dir0, dir1) = (tangent(from, 1.0), tangent(to, 0.0));
+        let (dir0, dir1) = (from.tangent(1.0), to.tangent(0.0));
         self.join(to.p0, dir0, dir1, stroke.join, stroke.miter_limit);
     }
 
@@ -186,14 +192,24 @@ impl Expander {
         }
     }
 
-    /// Extends an open end in the direction `dir`. Open ends are always centered.
+    /// Extends the start and the end of an open contour, given the directions of travel there.
+    fn caps(&mut self, ends: [Vec2; 2], directions: [Vec2; 2], style: StrokeCap) {
+        // Dashes of one-sided strokes have the middle of their ends off the outline.
+        let aside = (self.left - self.right) * 0.5;
+        let [start, end] = [0, 1].map(|i| ends[i] + directions[i].perp() * aside);
+        self.cap(start, -directions[0], style);
+        self.cap(end, directions[1], style);
+    }
+
+    /// Extends an end in the direction `dir`, around the middle of the stroke.
     fn cap(&mut self, at: Vec2, dir: Vec2, style: StrokeCap) {
-        let side = dir.perp() * self.left;
+        let half = (self.left + self.right) * 0.5;
+        let side = dir.perp() * half;
         match style {
             StrokeCap::Butt => {}
             StrokeCap::Round => self.wedge(at, side, -PI),
             StrokeCap::Square => {
-                let forward = dir * self.left;
+                let forward = dir * half;
                 let (left, right) = (at + side, at - side);
                 self.polygon(&[left, left + forward, right + forward, right]);
             }
@@ -257,17 +273,6 @@ impl Expander {
     }
 }
 
-/// Unit direction of travel. Falls back to the chord where a control point sits on an endpoint.
-fn tangent(curve: &QuadBezier, t: f32) -> Vec2 {
-    let derivative = (curve.p1 - curve.p0).lerp(curve.p2 - curve.p1, t);
-    let chord = curve.p2 - curve.p0;
-    if derivative.length_sq() > chord.length_sq() * 1e-10 {
-        derivative.normalize()
-    } else {
-        chord.normalize()
-    }
-}
-
 /// Drops curves too short to have a direction, and turns flat ones into lines. A flat curve that
 /// doubles back becomes two lines that meet at its turning point.
 fn push_segments(curve: QuadBezier, tolerance: f32, out: &mut Vec<QuadBezier>) {
@@ -307,7 +312,7 @@ fn interior_is_left(contour: &Contour, fill: &[QuadBezier], fill_rule: FillRule)
     else {
         return true;
     };
-    let nudge = tangent(longest, 0.5).perp() * (length(longest) * 1e-3);
+    let nudge = longest.tangent(0.5).perp() * (length(longest) * 1e-3);
     let middle = longest.eval(0.5);
     let filled = |point| fill_rule.contains(winding_number(fill, point));
     let (left, right) = (filled(middle + nudge), filled(middle - nudge));
@@ -488,6 +493,94 @@ mod tests {
             };
             assert_eq!(sample(StrokePosition::Inside), [0.0, 1.0, 1.0, 0.0]);
             assert_eq!(sample(StrokePosition::Outside), [1.0, 0.0, 0.0, 1.0]);
+        }
+    }
+
+    #[test]
+    fn dashes_leave_gaps_along_curves() {
+        let dashed = |dash_array: &[f32], dash_offset, cap| Stroke {
+            dash_array: dash_array.to_vec(),
+            dash_offset,
+            ..stroke(4.0, StrokeJoin::Miter, cap)
+        };
+        // Quarter turns of a circle, so lengths along it are angles.
+        let radius = 100.0 * 2.0 / std::f32::consts::PI;
+        let circle = PathData::ellipse(radius, radius);
+        let covered = coverage(&circle, &dashed(&[30.0, 20.0], 10.0, StrokeCap::Butt));
+        let at = |length: f32| {
+            let point = v(radius, 0.0).rotate(length / radius);
+            covered(point.x, point.y)
+        };
+        for i in 0..400u16 {
+            let length = f32::from(i);
+            let phase = (length + 10.0) % 50.0;
+            if phase.min((phase - 30.0).abs()).min(50.0 - phase) < 0.5 {
+                continue;
+            }
+            assert_eq!(at(length), f32::from(phase < 30.0), "{length}");
+        }
+    }
+
+    #[test]
+    fn every_dash_has_caps_and_joins() {
+        let corner = PathBuilder::new()
+            .move_to(v(0.0, 0.0))
+            .line_to(v(40.0, 0.0))
+            .line_to(v(40.0, 40.0))
+            .build();
+        let dashed = |dash_array: &[f32], dash_offset, cap| Stroke {
+            dash_array: dash_array.to_vec(),
+            dash_offset,
+            ..stroke(10.0, StrokeJoin::Miter, cap)
+        };
+        // Dashes cover 0 to 10 and 30 to 50, which is around the corner.
+        let at = |cap, x, y| coverage(&corner, &dashed(&[20.0, 20.0], 10.0, cap))(x, y);
+        for (cap, beyond, beyond_corner) in [
+            (StrokeCap::Butt, 0.0, 0.0),
+            (StrokeCap::Round, 1.0, 0.0),
+            (StrokeCap::Square, 1.0, 1.0),
+        ] {
+            assert_eq!(at(cap, 5.0, 4.5), 1.0);
+            assert_eq!(at(cap, 44.5, -4.5), 1.0);
+            assert_eq!(at(cap, 20.0, 0.1), 0.0);
+            for (x, y) in [(-4.5, 0.1), (14.5, 0.1), (25.5, 0.1), (40.1, 14.5)] {
+                assert_eq!(at(cap, x, y), beyond, "{cap:?} at {x}, {y}");
+            }
+            assert_eq!(at(cap, 14.5, 4.5), beyond_corner, "{cap:?}");
+        }
+        // Dashes without a length are dots.
+        let dots = coverage(&corner, &dashed(&[0.0, 20.0], 0.0, StrokeCap::Round));
+        for (x, y, expected) in [(0.1, 0.1, 1.0), (24.0, 1.0, 1.0), (24.0, 4.5, 0.0)] {
+            assert_eq!(dots(x, y), expected, "{x}, {y}");
+        }
+        assert_eq!(dots(40.1, 20.1), 1.0);
+        assert!(
+            stroke_to_quads(&corner, &dashed(&[0.0, 20.0], 0.0, StrokeCap::Butt), 0.1).is_empty()
+        );
+    }
+
+    #[test]
+    fn dashes_stay_on_their_side() {
+        let square = PathData::rounded_rect(60.0, 60.0, [0.0; 4]);
+        for (position, covered_y, empty_y) in [
+            (StrokePosition::Inside, 3.0, -3.0),
+            (StrokePosition::Outside, -3.0, 3.0),
+        ] {
+            let stroke = Stroke {
+                position,
+                dash_array: vec![20.0, 20.0],
+                dash_offset: -10.0,
+                ..stroke(6.0, StrokeJoin::Miter, StrokeCap::Round)
+            };
+            let covered = coverage(&square, &stroke);
+            assert_eq!(covered(20.1, covered_y), 1.0);
+            assert_eq!(covered(20.1, empty_y), 0.0);
+            // Caps are as wide as the stroke, and round around its middle.
+            for x in [7.5, 32.5] {
+                assert_eq!(covered(x, covered_y), 1.0, "{position:?} {x}");
+                assert_eq!(covered(x, covered_y * 0.1), 0.0, "{position:?} {x}");
+            }
+            assert_eq!(covered(6.5, covered_y), 0.0);
         }
     }
 

@@ -1,6 +1,11 @@
+use std::f32::consts::SQRT_2;
+
 use plate_math::{winding_number, Aabb, Affine2D, CubicBezier, QuadBezier, Vec2};
 
-use crate::{FillRule, Stroke};
+use crate::{sdf, FillRule, Stroke, StrokeCap};
+
+/// Control point distance that makes a cubic follow a quarter circle.
+const KAPPA: f32 = 0.552_284_8;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum PathCmd {
@@ -25,6 +30,8 @@ pub struct Contour {
     pub start: Vec2,
     pub curves: Vec<QuadBezier>,
     pub closed: bool,
+    /// Where the caps of a contour without any length point.
+    pub direction: Vec2,
 }
 
 impl Contour {
@@ -33,6 +40,7 @@ impl Contour {
             start,
             curves: Vec::new(),
             closed: false,
+            direction: Vec2::new(1.0, 0.0),
         }
     }
 
@@ -46,6 +54,46 @@ impl Contour {
 }
 
 impl PathData {
+    /// Outline of a rectangle spanning `(0, 0)` to `(width, height)`, drawn like an SVG `<rect>`:
+    /// clockwise from the left end of the top edge. Radii go top-left, top-right, bottom-right,
+    /// bottom-left, and shrink to fit.
+    pub fn rounded_rect(width: f32, height: f32, radii: [f32; 4]) -> Self {
+        let [tl, tr, br, bl] = sdf::fit_radii(width, height, radii);
+        let mut builder = PathBuilder::new();
+        builder.move_to(Vec2::new(tl, 0.0));
+        // Every corner with its radius, and the directions into and out of it.
+        let [right, down] = [Vec2::new(1.0, 0.0), Vec2::new(0.0, 1.0)];
+        for (corner, radius, into, out) in [
+            (Vec2::new(width, 0.0), tr, right, down),
+            (Vec2::new(width, height), br, down, -right),
+            (Vec2::new(0.0, height), bl, -right, -down),
+            (Vec2::ZERO, tl, -down, right),
+        ] {
+            let handle = radius * (1.0 - KAPPA);
+            builder.line_to(corner - into * radius);
+            if radius > 0.0 {
+                builder.cubic_to(
+                    corner - into * handle,
+                    corner + out * handle,
+                    corner + out * radius,
+                );
+            }
+        }
+        builder.close().build()
+    }
+
+    /// Outline of an ellipse around `(0, 0)`, drawn like an SVG `<ellipse>`: clockwise from its right
+    /// end.
+    pub fn ellipse(rx: f32, ry: f32) -> Self {
+        let [x, y] = [Vec2::new(rx, 0.0), Vec2::new(0.0, ry)];
+        let mut builder = PathBuilder::new();
+        builder.move_to(x);
+        for (from, to) in [(x, y), (y, -x), (-x, -y), (-y, x)] {
+            builder.cubic_to(from + to * KAPPA, to + from * KAPPA, to);
+        }
+        builder.close().build()
+    }
+
     /// Exact bounds of the outline, without stroke.
     pub fn bounds(&self) -> Aabb {
         let mut bounds = Aabb::EMPTY;
@@ -151,22 +199,17 @@ impl PathData {
         self.fill_rule.contains(winding_number(&curves, point))
     }
 
-    /// Checks if a point is on the stroke. Joins and caps are treated as round.
+    /// Checks if a point is on the stroke, and not in a gap between its dashes. Joins are treated as
+    /// round.
     pub fn stroke_contains(&self, stroke: &Stroke, point: Vec2) -> bool {
-        let sign = if self.contains(point) { -1.0 } else { 1.0 };
-        self.contours(self.hit_tolerance()).iter().any(|contour| {
-            let distance = contour
-                .curves
-                .iter()
-                .filter(|curve| curve.bounds().expand(stroke.width).contains_point(point))
-                .map(|curve| curve.distance(point))
-                .fold(f32::INFINITY, f32::min);
-            if contour.closed {
-                stroke.covers(distance * sign)
-            } else {
-                distance <= stroke.width * 0.5
-            }
-        })
+        let half = stroke.width * 0.5;
+        let is_covered = |past: f32, aside: f32| match stroke.cap {
+            _ if past <= 0.0 => aside <= half,
+            StrokeCap::Butt => false,
+            StrokeCap::Round => past.hypot(aside) <= half,
+            StrokeCap::Square => past.max(aside) <= half,
+        };
+        stroke.width > 0.0 && self.any_dash(stroke, point, &Affine2D::identity(), half, is_covered)
     }
 
     /// Checks if a local point is within `tolerance` of the middle of the stroke, measured after
@@ -178,28 +221,36 @@ impl PathData {
         transform: &Affine2D,
         tolerance: f32,
     ) -> bool {
-        let sign = if self.contains(point) { -1.0 } else { 1.0 };
-        let middle = stroke.middle() * transform.mean_scale();
-        let reach = tolerance + middle.abs();
-        let target = transform.transform_point(point);
-        self.contours(self.hit_tolerance()).iter().any(|contour| {
-            let distance = contour
-                .curves
-                .iter()
-                .map(|curve| {
-                    let [p0, p1, p2] =
-                        [curve.p0, curve.p1, curve.p2].map(|p| transform.transform_point(p));
-                    QuadBezier::new(p0, p1, p2)
-                })
-                .filter(|curve| curve.bounds().expand(reach).contains_point(target))
-                .map(|curve| curve.distance(target))
-                .fold(f32::INFINITY, f32::min);
-            if contour.closed {
-                (distance * sign - middle).abs() <= tolerance
-            } else {
-                distance <= tolerance
-            }
+        self.any_dash(stroke, point, transform, tolerance, |past, aside| {
+            past.hypot(aside) <= tolerance
         })
+    }
+
+    /// Looks for a dash, or a whole subpath of a solid stroke, that a point is close enough to.
+    /// `is_close` gets how far the point is past an open end, and how far from the middle of the
+    /// stroke, both after `transform`. Nothing further than `reach` in both directions is asked for.
+    fn any_dash(
+        &self,
+        stroke: &Stroke,
+        point: Vec2,
+        transform: &Affine2D,
+        reach: f32,
+        is_close: impl Fn(f32, f32) -> bool,
+    ) -> bool {
+        let side = if self.contains(point) { -1.0 } else { 1.0 };
+        let middle = stroke.middle() * transform.mean_scale() * side;
+        let reach = (reach + middle.abs()) * SQRT_2;
+        let target = transform.transform_point(point);
+        self.contours(self.hit_tolerance())
+            .into_iter()
+            .any(|contour| {
+                // Open subpaths are always centered.
+                let middle = if contour.closed { middle } else { 0.0 };
+                contour.dashes(stroke).iter().any(|dash| {
+                    dash.offsets(target, transform, reach)
+                        .any(|[past, aside]| is_close(past, (aside - middle).abs()))
+                })
+            })
     }
 
     fn hit_tolerance(&self) -> f32 {

@@ -3,6 +3,7 @@
 //! Space is Y-down throughout, matching the DOM, Canvas, and SVG.
 
 mod camera;
+mod dash;
 mod node;
 mod path;
 mod scene;

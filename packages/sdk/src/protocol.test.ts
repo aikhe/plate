@@ -42,6 +42,8 @@ describe('BatchBuilder', () => {
             join: 'round',
             cap: 'square',
             miterLimit: 8,
+            dashArray: [6, 3],
+            dashOffset: -1,
           },
         })
         .upsertEllipse(3, { rx: 5, ry: 6, visible: false, opacity: 0.5 })
@@ -71,7 +73,7 @@ describe('BatchBuilder', () => {
       7, 0, 0, 0,
       // opcode, flags, fill_len, stroke_len, reserved, z_order, id, parent
       1, 1 | 2 | 8, 0, 0,  0, 0, 0, 0,  0, 0, 0, 0,          0, 0, 0, 0, 0, 1, 0, 0,  0, 0, 0, 0, 0, 0, 0, 0,
-      2, 1, 5, 0,         10, 0, 0, 0,  253, 255, 255, 255,  2, 0, 0, 0, 0, 0, 0, 0,  0, 0, 0, 0, 0, 1, 0, 0,
+      2, 1, 5, 0,         14, 0, 0, 0,  253, 255, 255, 255,  2, 0, 0, 0, 0, 0, 0, 0,  0, 0, 0, 0, 0, 1, 0, 0,
       3, 0, 0, 0,          0, 0, 0, 0,  0, 0, 0, 0,          3, 0, 0, 0, 0, 0, 0, 0,  0, 0, 0, 0, 0, 0, 0, 0,
       4, 16, 5, 0,         0, 0, 0, 0,  0, 0, 0, 0,          4, 0, 0, 0, 0, 0, 0, 0,  0, 0, 0, 0, 0, 0, 0, 0,
       // command_count, commands
@@ -86,7 +88,7 @@ describe('BatchBuilder', () => {
     // prettier-ignore
     expect(floats).toEqual([
       ...IDENTITY, 0.5,  100, 50, 1, 1, 1, 1, 4, 3, 2, 1,
-      ...IDENTITY, 0.5,  10, 20, 1, 2, 3, 4,  ...RED,  2, 1, 1, 2, 8, ...RED,
+      ...IDENTITY, 0.5,  10, 20, 1, 2, 3, 4,  ...RED,  2, 1, 1, 2, 8, -1, 2, 6, 3, ...RED,
       ...IDENTITY, 0.5,  5, 6,
       ...IDENTITY, 0.5,  0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13,  ...RED,
       1, 0, 0, 1, 7, 8,
@@ -138,13 +140,13 @@ describe('BatchBuilder', () => {
           fill: { type: 'radial', center: { x: 1, y: 2 }, focal: { x: 3, y: 4 }, radius: 5, stops },
         }),
     );
-    expect(ops.slice(2, 6)).toEqual([21, 0, 27, 0]);
+    expect(ops.slice(2, 6)).toEqual([21, 0, 29, 0]);
     expect(ops.slice(30, 34)).toEqual([22, 0, 0, 0]);
     const ramp = [0, 1, 1, 1, 1, 1, 0, 0, 0, 0.5];
     // prettier-ignore
-    expect(floats.slice(13, 13 + 21 + 27)).toEqual([
+    expect(floats.slice(13, 13 + 21 + 29)).toEqual([
       1,  0, 0.25, 1, 0.5,  ...IDENTITY,  ...ramp,
-      3, 0, 0, 0, 4,
+      3, 0, 0, 0, 4, 0, 0,
       2,  0.5, 0.5, 0.5, 0.5, 0.25,  2, 0, 0, 2, 4, 5,  ...ramp,
     ]);
     expect(floats.slice(-22)).toEqual([2, 1, 2, 3, 4, 5, ...IDENTITY, ...ramp]);
@@ -193,6 +195,9 @@ describe('BatchBuilder', () => {
     expect(() => batch.upsertRect(1, { ...size, parent: 0 })).toThrow(RangeError);
     expect(() => batch.upsertRect(1, { ...size, fill: 'red' })).toThrow(TypeError);
     expect(() => batch.upsertFrame(1, { ...size, background: 'red' })).toThrow(TypeError);
+    const dashArray = Array.from({ length: 2 ** 16 }, () => 1);
+    const stroke = { paint: '#000', width: 1, dashArray };
+    expect(() => batch.upsertRect(1, { ...size, stroke })).toThrow(RangeError);
     expect(batch.encode().ops).toHaveLength(12);
     expect(batch.encode().floats).toHaveLength(0);
   });

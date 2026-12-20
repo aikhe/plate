@@ -94,12 +94,14 @@
 //! # Strokes
 //!
 //! ```text
-//! width, position, join, cap, miter_limit, then a paint
+//! width, position, join, cap, miter_limit, dash_offset, dash_count, then that many dashes, then a paint
 //! ```
 //!
 //! - `position`: 0 center, 1 inside, 2 outside
 //! - `join`: 0 miter, 1 round, 2 bevel
 //! - `cap`: 0 butt, 1 round, 2 square
+//! - dashes: lengths of dashes and the gaps after them, like SVG `stroke-dasharray`. A `dash_count`
+//!   of 0 is a solid stroke.
 //!
 //! The single-node methods of the engine take the same `flags`, shape floats (`geometry`), path
 //! commands, paints, and strokes as separate arrays. An empty array means no fill or stroke.
@@ -396,9 +398,15 @@ pub fn decode_stroke(floats: &[f32]) -> Result<Option<Stroke>, InputError> {
     if floats.is_empty() {
         return Ok(None);
     }
-    let [width, position, join, cap, miter_limit, paint @ ..] = floats else {
+    let [width, position, join, cap, miter_limit, dash_offset, dash_count, rest @ ..] = floats
+    else {
         return Err(InputError::Stroke);
     };
+    let is_count = dash_count.fract() == 0.0 && *dash_count >= 0.0;
+    let (dash_array, paint) = is_count
+        .then(|| rest.split_at_checked(*dash_count as usize))
+        .flatten()
+        .ok_or(InputError::Stroke)?;
     Ok(Some(Stroke {
         paint: decode_paint(paint)?.ok_or(InputError::Stroke)?,
         width: *width,
@@ -421,6 +429,8 @@ pub fn decode_stroke(floats: &[f32]) -> Result<Option<Stroke>, InputError> {
             _ => return Err(InputError::Stroke),
         },
         miter_limit: *miter_limit,
+        dash_array: dash_array.to_vec(),
+        dash_offset: *dash_offset,
     }))
 }
 
@@ -567,10 +577,11 @@ mod tests {
         encoder.floats.extend([100.0, 50.0, 1.0, 1.0, 1.0, 1.0]);
         encoder.floats.extend([4.0, 3.0, 2.0, 1.0]);
 
-        encoder.header(OP_UPSERT_RECT, FLAG_VISIBLE, [5, 10], -3, [2, 1 << 40]);
+        encoder.header(OP_UPSERT_RECT, FLAG_VISIBLE, [5, 14], -3, [2, 1 << 40]);
         encoder.floats.extend([10.0, 20.0, 1.0, 2.0, 3.0, 4.0]);
         encoder.floats.extend(RED);
         encoder.floats.extend([2.0, 1.0, 1.0, 2.0, 8.0]);
+        encoder.floats.extend([-1.0, 2.0, 6.0, 3.0]);
         encoder.floats.extend(RED);
 
         encoder.header(OP_UPSERT_ELLIPSE, 0, [0, 0], 0, [3, 0]);
@@ -643,6 +654,8 @@ mod tests {
                         join: StrokeJoin::Round,
                         cap: StrokeCap::Square,
                         miter_limit: 8.0,
+                        dash_array: vec![6.0, 3.0],
+                        dash_offset: -1.0,
                         ..Stroke::new(Color::new(1.0, 0.0, 0.0, 1.0), 2.0)
                     }),
                     ..node(rect)
@@ -746,8 +759,15 @@ mod tests {
         ] {
             assert_eq!(decode_paint(paint), Err(InputError::Paint));
         }
-        let no_paint = [1.0, 0.0, 0.0, 0.0, 4.0];
-        assert_eq!(decode_stroke(&no_paint), Err(InputError::Stroke));
+        // Without a paint, and with fewer dashes than it says.
+        assert_eq!(
+            decode_stroke(&[1.0, 0.0, 0.0, 0.0, 4.0, 0.0, 0.0]),
+            Err(InputError::Stroke)
+        );
+        for dash_count in [6.0, 0.5, -1.0, f32::NAN, f32::INFINITY] {
+            let stroke = [&[1.0, 0.0, 0.0, 0.0, 4.0, 0.0, dash_count][..], &RED].concat();
+            assert_eq!(decode_stroke(&stroke), Err(InputError::Stroke));
+        }
         assert_eq!(
             (decode_paint(&[]), decode_stroke(&[])),
             (Ok(None), Ok(None))

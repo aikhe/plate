@@ -440,6 +440,13 @@ impl DrawList {
                 frame
             }
         };
+        // Distances do not tell how far along the outline a pixel is, which dashes depend on.
+        if stroke.is_some_and(Stroke::is_dashed) {
+            if let Some(outline) = node.shape.outline() {
+                self.push_path(item, &outline, fill, stroke, max_scale);
+            }
+            return;
+        }
         if fill.is_some() || stroke.is_some() {
             self.push_sdf(item, &primitive, fill, stroke);
         }
@@ -962,6 +969,46 @@ mod tests {
             assert_eq!(instance.position != 0, masked);
             assert_ne!(instance.stroke_shape[1], 0);
         }
+    }
+
+    #[test]
+    fn dashes_turn_shapes_into_paths() {
+        let mut scene = Scene::new();
+        let ellipse = Shape::Ellipse { rx: 50.0, ry: 20.0 };
+        let border = |dash_array: &[f32]| Stroke {
+            position: StrokePosition::Inside,
+            dash_array: dash_array.to_vec(),
+            ..Stroke::new(Color::BLACK, 2.0)
+        };
+        for node in [rect(0.0, 0.0), filled(ellipse, 100.0, 100.0)] {
+            let id = scene.insert(SceneNode {
+                stroke: Some(border(&[5.0, 3.0])),
+                ..node
+            });
+            let list = built(&mut scene);
+            assert_eq!((list.sdf.len(), list.slug.len()), (0, 1));
+            // Both parts are in one instance, so they fade together.
+            let [fill, stroke] = [list.slug[0].fill_shape, list.slug[0].stroke_shape];
+            assert!(fill[1] != 0 && stroke[1] != 0);
+            assert_eq!(list.slug[0].position, position_code(StrokePosition::Inside));
+
+            // Without gaps, they are as fast as ever.
+            for solid in [&[][..], &[0.0], &[5.0, -1.0]] {
+                scene.update(id, |node| node.stroke = Some(border(solid)));
+                let list = built(&mut scene);
+                assert_eq!((list.sdf.len(), list.slug.len()), (1, 0), "{solid:?}");
+            }
+            scene.clear();
+        }
+
+        // The backdrop of a frame stays below its border.
+        scene.insert(SceneNode {
+            stroke: Some(border(&[5.0, 3.0])),
+            ..frame(Affine2D::identity())
+        });
+        let list = built(&mut scene);
+        let kinds: Vec<_> = batches(&list).iter().map(|batch| batch.kind).collect();
+        assert_eq!(kinds, [BatchKind::Sdf, BatchKind::Slug]);
     }
 
     #[test]

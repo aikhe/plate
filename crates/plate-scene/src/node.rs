@@ -55,6 +55,13 @@ impl SceneNode {
             && self.opacity < 1.0
     }
 
+    /// Checks if this is drawn curve by curve. All paths are, and so is every other shape with a
+    /// dashed stroke, since dashes follow the length of the outline.
+    pub fn is_drawn_as_path(&self) -> bool {
+        let is_dashed = || self.stroke.as_ref().is_some_and(Stroke::is_dashed);
+        matches!(self.shape, Shape::Path(_)) || self.shape.is_paintable() && is_dashed()
+    }
+
     /// Local bounds including the stroke. May overestimate paths with miter joins or square caps.
     pub fn local_bounds(&self) -> Aabb {
         let bounds = self.shape.bounds();
@@ -73,7 +80,7 @@ impl SceneNode {
             _ => 1.0,
         };
         let cap = match stroke.cap {
-            StrokeCap::Square if is_path => SQRT_2,
+            StrokeCap::Square if self.is_drawn_as_path() => SQRT_2,
             _ => 1.0,
         };
         bounds.expand((reach * miter.max(cap)).max(0.0))
@@ -82,6 +89,10 @@ impl SceneNode {
     /// Checks if a local point touches painted pixels. Frames and images are always solid.
     pub fn contains_local(&self, point: Vec2) -> bool {
         let stroke = self.stroke.as_ref();
+        let on_dash = |stroke: &Stroke| {
+            let outline = self.shape.outline();
+            outline.is_some_and(|outline| outline.stroke_contains(stroke, point))
+        };
         let distance = match &self.shape {
             Shape::Path(path) => {
                 return self.fill.is_some() && path.contains(point)
@@ -103,23 +114,34 @@ impl SceneNode {
             Shape::Group => return false,
         };
         let solid = self.fill.is_some() || matches!(self.shape, Shape::Frame { .. });
-        solid && distance <= 0.0 || stroke.is_some_and(|stroke| stroke.covers(distance))
+        solid && distance <= 0.0
+            || stroke.is_some_and(|stroke| {
+                if stroke.is_dashed() {
+                    on_dash(stroke)
+                } else {
+                    stroke.covers(distance)
+                }
+            })
     }
 
-    /// Checks if a local point is within `tolerance` world units of the middle of the stroke, which
-    /// makes thin strokes easy to pick. Never true without a stroke. Skewed rectangles and ellipses,
+    /// Checks if a local point is within `tolerance` world units of the middle of the stroke, or of
+    /// one of its dashes, which makes thin strokes easy to pick. Never true without a stroke. Skewed rectangles and ellipses,
     /// and rounded corners stretched unevenly, are approximated.
     pub fn is_near_stroke(&self, point: Vec2, world: &Affine2D, tolerance: f32) -> bool {
         let Some(stroke) = self.stroke.as_ref().filter(|stroke| stroke.width > 0.0) else {
             return false;
         };
+        if self.is_drawn_as_path() {
+            let outline = self.shape.outline();
+            return outline
+                .is_some_and(|outline| outline.is_near_stroke(stroke, point, world, tolerance));
+        }
         // Distances are measured at world scale. Without skew, stretching the shape along its own
         // axes gives the same ones as transforming it.
         let scale = world.axis_scales();
         let mean_scale = world.mean_scale();
         let stretched = Vec2::new(point.x * scale.x, point.y * scale.y);
         let distance = match &self.shape {
-            Shape::Path(path) => return path.is_near_stroke(stroke, point, world, tolerance),
             Shape::Rect {
                 width,
                 height,
@@ -135,7 +157,7 @@ impl SceneNode {
                 sdf::rounded_rect(stretched, width * scale.x, height * scale.y, radii)
             }
             Shape::Ellipse { rx, ry } => sdf::ellipse(stretched, rx * scale.x, ry * scale.y),
-            Shape::Image { .. } | Shape::Group => return false,
+            Shape::Path(_) | Shape::Image { .. } | Shape::Group => return false,
         };
         (distance - stroke.middle() * mean_scale).abs() <= tolerance
     }

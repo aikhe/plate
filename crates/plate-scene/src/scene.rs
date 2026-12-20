@@ -405,7 +405,7 @@ impl Scene {
     }
 
     /// Nodes whose outline changed and needs repacking: the shape, or the stroke's width,
-    /// position, join, cap, or miter limit.
+    /// position, join, cap, miter limit, or dashes.
     pub fn geometry_dirty(&self) -> impl Iterator<Item = NodeId> + '_ {
         self.changes()
             .filter(|(_, change)| *change == Change::Geometry)
@@ -698,7 +698,7 @@ fn same_outline(a: Option<&Stroke>, b: Option<&Stroke>) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{FillRule, PathBuilder, PathData, StrokePosition};
+    use crate::{FillRule, PathBuilder, PathData, StrokeCap, StrokePosition};
     use plate_math::Color;
     use std::f32::consts::FRAC_PI_4;
 
@@ -1425,6 +1425,100 @@ mod tests {
             assert_eq!(scene.hit_test_with_tolerance(hit, 3.0), Some(id));
             assert_eq!(scene.hit_test_with_tolerance(miss, 3.0), None);
         }
+    }
+
+    #[test]
+    fn gaps_between_dashes_are_not_hit() {
+        let dashed = |shape, cap, position| SceneNode {
+            stroke: Some(Stroke {
+                position,
+                cap,
+                dash_array: vec![20.0, 20.0],
+                dash_offset: -10.0,
+                ..Stroke::new(Color::BLACK, 8.0)
+            }),
+            ..SceneNode::new(shape)
+        };
+        // Whether a stroke covers X, with dashes from 90 to 110 and 130 to 150 along the X axis.
+        for (cap, position, y, hits) in [
+            (
+                StrokeCap::Butt,
+                StrokePosition::Center,
+                0.1,
+                [false, true, false, true],
+            ),
+            (StrokeCap::Round, StrokePosition::Center, 0.1, [true; 4]),
+            (
+                StrokeCap::Round,
+                StrokePosition::Center,
+                3.9,
+                [false, true, false, true],
+            ),
+            (StrokeCap::Square, StrokePosition::Center, 3.9, [true; 4]),
+            (StrokeCap::Round, StrokePosition::Inside, 4.0, [true; 4]),
+            (
+                StrokeCap::Round,
+                StrokePosition::Inside,
+                7.9,
+                [false, true, false, true],
+            ),
+            (StrokeCap::Square, StrokePosition::Inside, 7.9, [true; 4]),
+            (StrokeCap::Square, StrokePosition::Inside, -0.5, [false; 4]),
+            (StrokeCap::Square, StrokePosition::Outside, -7.9, [true; 4]),
+        ] {
+            let rect = Shape::Rect {
+                width: 200.0,
+                height: 200.0,
+                radii: [0.0; 4],
+            };
+            let path = Shape::Path(rect.outline().unwrap().into_owned());
+            for shape in [rect, path] {
+                let mut scene = Scene::new();
+                let id = scene.insert(dashed(shape, cap, position));
+                let actual =
+                    [86.5, 100.0, 113.5, 140.0].map(|x| scene.hit_test(v(x, y)) == Some(id));
+                assert_eq!(actual, hits, "{cap:?} {position:?} at {y}");
+                assert_eq!(scene.hit_test(v(120.0, y)), None);
+            }
+        }
+    }
+
+    #[test]
+    fn tolerance_reaches_around_every_dash() {
+        let mut scene = Scene::new();
+        let thin = |shape| SceneNode {
+            transform: Affine2D::scale(2.0, 2.0),
+            stroke: Some(Stroke {
+                dash_array: vec![10.0, 10.0],
+                ..Stroke::new(Color::BLACK, 0.5)
+            }),
+            ..SceneNode::new(shape)
+        };
+        let id = scene.insert(thin(line(100.0)));
+        // In world units, dashes run from 0 to 20 and 40 to 60.
+        for (x, y, hit) in [
+            (10.0, 3.9, true),
+            (23.9, 0.0, true),
+            (23.0, 3.5, false),
+            (30.0, 0.0, false),
+            (36.1, 0.0, true),
+        ] {
+            let expected = hit.then_some(id);
+            assert_eq!(
+                scene.hit_test_with_tolerance(v(x, y), 4.0),
+                expected,
+                "{x}, {y}"
+            );
+        }
+        scene.remove(id);
+
+        let circle = Shape::Ellipse { rx: 20.0, ry: 20.0 };
+        let id = scene.insert(thin(circle));
+        let at = |degrees: f32| v(40.0, 0.0).rotate(degrees.to_radians());
+        assert_eq!(scene.hit_test_with_tolerance(at(14.0), 4.0), Some(id));
+        assert_eq!(scene.hit_test_with_tolerance(at(43.0), 4.0), None);
+        assert_eq!(scene.hit_test(at(72.0)), Some(id));
+        assert_eq!(scene.hit_test(at(43.0)), None);
     }
 
     #[test]

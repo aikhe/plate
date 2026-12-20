@@ -1,5 +1,5 @@
 use plate_math::Aabb;
-use plate_scene::{Camera, Scene, Shape};
+use plate_scene::{Camera, Scene};
 use web_sys::{WebGl2RenderingContext as Gl, WebGlFramebuffer, WebGlRenderbuffer, WebGlTexture};
 
 use crate::gl::RendererError;
@@ -149,7 +149,7 @@ impl Frame<'_> {
         let scale = f64::from(self.camera.pixel_scale());
         let areas = self.scene.resolved_in(view).filter_map(|resolved| {
             let node = self.scene.get(resolved.id)?;
-            let is_drawn = matches!(node.shape, Shape::Path(_))
+            let is_drawn = node.is_drawn_as_path()
                 && (node.fill.is_some() || node.stroke.is_some())
                 && resolved.opacity > 0.0;
             let shown = resolved.bounds.intersection(view);
@@ -368,7 +368,7 @@ impl LayerTarget {
 mod tests {
     use super::*;
     use plate_math::{Affine2D, Color, Vec2};
-    use plate_scene::{NodeId, PathBuilder, SceneNode};
+    use plate_scene::{NodeId, PathBuilder, SceneNode, Shape};
 
     /// Square grid of touching 10x10 squares.
     fn grid(side: u16) -> Scene {
