@@ -191,6 +191,18 @@ impl PlateWasmEngine {
         self.renderer.remove_image(image_id);
     }
 
+    /// Registers or replaces a TrueType/OpenType font for `UpsertText` nodes.
+    pub fn register_font(&mut self, font_id: u32, bytes: &[u8]) -> Result<(), JsValue> {
+        self.scene
+            .register_font(font_id, bytes.to_vec())
+            .map_err(|error| JsError::new(&error.to_string()).into())
+    }
+
+    /// Removes a registered font. Text nodes using it stop drawing until registered again.
+    pub fn remove_font(&mut self, font_id: u32) {
+        self.scene.remove_font(font_id);
+    }
+
     /// Adds or replaces a frame. `geometry` is `[width, height, r, g, b, a, tl, tr, br, bl]`.
     pub fn upsert_frame(
         &mut self,

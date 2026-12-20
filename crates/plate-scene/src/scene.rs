@@ -5,7 +5,11 @@ use std::ops::Range;
 
 use plate_math::{Aabb, Affine2D, Vec2};
 
-use crate::{sdf, NodeId, PathData, SceneNode, Shape, SpatialIndex, Stroke};
+use crate::{
+    sdf,
+    text::{layout_text, TextLayout},
+    FontData, FontError, NodeId, PathData, SceneNode, Shape, SpatialIndex, Stroke,
+};
 
 /// Retained scene graph.
 ///
@@ -16,6 +20,7 @@ pub struct Scene {
     entries: HashMap<NodeId, Entry>,
     /// `(parent, child)` pairs. Parents may not exist yet.
     edges: BTreeSet<(NodeId, NodeId)>,
+    fonts: HashMap<u32, FontData>,
     next_id: u64,
     next_order: u64,
     version: u64,
@@ -42,6 +47,8 @@ pub enum Change {
 #[derive(Clone, Debug)]
 struct Entry {
     node: SceneNode,
+    /// Cached glyph outline path for [`Shape::Text`] nodes.
+    text_path: Option<PathData>,
     local_bounds: Aabb,
     order: u64,
 }
@@ -226,6 +233,7 @@ impl Default for Scene {
         Self {
             entries: HashMap::new(),
             edges: BTreeSet::new(),
+            fonts: HashMap::new(),
             next_id: 1,
             next_order: 0,
             version: 0,
@@ -240,6 +248,84 @@ impl Default for Scene {
 impl Scene {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Registers or replaces a TrueType/OpenType font under `font_id`. Any existing text nodes
+    /// referencing `font_id` are immediately reshaped and marked dirty.
+    pub fn register_font(&mut self, font_id: u32, bytes: Vec<u8>) -> Result<(), FontError> {
+        let font = FontData::parse(bytes)?;
+        self.fonts.insert(font_id, font);
+        self.refresh_font_users(font_id);
+        Ok(())
+    }
+
+    /// Removes a font. Text nodes referencing `font_id` stop drawing until a font is registered
+    /// under that ID again.
+    pub fn remove_font(&mut self, font_id: u32) -> bool {
+        if self.fonts.remove(&font_id).is_none() {
+            return false;
+        }
+        self.refresh_font_users(font_id);
+        true
+    }
+
+    pub fn has_font(&self, font_id: u32) -> bool {
+        self.fonts.contains_key(&font_id)
+    }
+
+    /// Cached shaped outline for a [`Shape::Text`] node, if its font is registered.
+    pub fn text_path(&self, id: NodeId) -> Option<&PathData> {
+        self.entries.get(&id)?.text_path.as_ref()
+    }
+
+    fn shape_text(&self, shape: &Shape) -> Option<PathData> {
+        let Shape::Text {
+            font_id,
+            text,
+            font_size,
+            line_height,
+            letter_spacing,
+            max_width,
+            align,
+        } = shape
+        else {
+            return None;
+        };
+        let font = self.fonts.get(font_id)?;
+        Some(layout_text(
+            font,
+            TextLayout {
+                text,
+                font_size: *font_size,
+                line_height: *line_height,
+                letter_spacing: *letter_spacing,
+                max_width: *max_width,
+                align: *align,
+            },
+        ))
+    }
+
+    fn refresh_font_users(&mut self, font_id: u32) {
+        let affected: Vec<NodeId> = self
+            .entries
+            .iter()
+            .filter_map(|(&id, entry)| match entry.node.shape {
+                Shape::Text { font_id: fid, .. } if fid == font_id => Some(id),
+                _ => None,
+            })
+            .collect();
+        for id in affected {
+            let text_path = self.shape_text(&self.entries[&id].node.shape);
+            let local_bounds = self.entries[&id]
+                .node
+                .local_bounds_with_outline(text_path.as_ref());
+            if let Some(entry) = self.entries.get_mut(&id) {
+                entry.text_path = text_path;
+                entry.local_bounds = local_bounds;
+            }
+            self.touch(id, Change::Geometry);
+            self.outdate(id);
+        }
     }
 
     /// Adds a node under a new ID.
@@ -257,14 +343,17 @@ impl Scene {
     /// Replacing keeps the original insertion order.
     pub fn upsert(&mut self, id: NodeId, mut node: SceneNode) -> bool {
         node.id = id;
-        let Some(entry) = self.entries.get_mut(&id) else {
+        if !self.entries.contains_key(&id) {
             if let Some(parent) = node.parent {
                 self.edges.insert((parent, id));
             }
+            let text_path = self.shape_text(&node.shape);
+            let local_bounds = node.local_bounds_with_outline(text_path.as_ref());
             self.entries.insert(
                 id,
                 Entry {
-                    local_bounds: node.local_bounds(),
+                    text_path,
+                    local_bounds,
                     node,
                     order: self.next_order,
                 },
@@ -274,13 +363,14 @@ impl Scene {
             self.touch(id, Change::Geometry);
             self.restructure();
             return true;
-        };
+        }
 
-        let old = &entry.node;
+        let old = &self.entries[&id].node;
         if *old == node {
             return false;
         }
-        let outline_changed = old.shape != node.shape
+        let shape_changed = old.shape != node.shape;
+        let outline_changed = shape_changed
             || old.clip_path != node.clip_path
             || old.effects != node.effects
             || !same_outline(old.stroke.as_ref(), node.stroke.as_ref());
@@ -306,8 +396,13 @@ impl Scene {
                 self.edges.insert((parent, id));
             }
         }
+        let new_text_path = shape_changed.then(|| self.shape_text(&node.shape));
+        let entry = self.entries.get_mut(&id).unwrap();
+        if let Some(text_path) = new_text_path {
+            entry.text_path = text_path;
+        }
         if outline_changed {
-            entry.local_bounds = node.local_bounds();
+            entry.local_bounds = node.local_bounds_with_outline(entry.text_path.as_ref());
         }
         entry.node = node;
         self.touch(id, change);
@@ -538,15 +633,22 @@ impl Scene {
         self.resolved_in(Aabb::from_points([world_point]).expand(tolerance))
             .rev()
             .filter(move |resolved| {
-                let node = &self.entries[&resolved.id].node;
+                let entry = &self.entries[&resolved.id];
+                let node = &entry.node;
+                let text_outline = entry.text_path.as_ref();
                 let is_faded_image =
                     matches!(node.shape, Shape::Image { .. }) && resolved.opacity <= 0.0;
                 !is_faded_image
                     && resolved.world.inverse().is_some_and(|inverse| {
                         let point = inverse.transform_point(world_point);
-                        node.contains_local(point)
+                        node.contains_local_with_outline(point, text_outline)
                             || tolerance > 0.0
-                                && node.is_near_stroke(point, &resolved.world, tolerance)
+                                && node.is_near_stroke_with_outline(
+                                    point,
+                                    &resolved.world,
+                                    tolerance,
+                                    text_outline,
+                                )
                     })
                     && self.inside_clips(resolved, world_point)
             })

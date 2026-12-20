@@ -19,6 +19,8 @@ import {
   type PathOptions,
   type RectOptions,
   type Stroke,
+  type TextAlign,
+  type TextOptions,
 } from './types.js';
 
 export const Opcode = {
@@ -31,6 +33,7 @@ export const Opcode = {
   Clear: 7,
   UpsertImage: 8,
   UpsertGroup: 9,
+  UpsertText: 10,
 } as const;
 
 type Opcode = (typeof Opcode)[keyof typeof Opcode];
@@ -66,6 +69,9 @@ const BLEND_MODE: Record<BlendMode, number> = {
   color: 14,
   luminosity: 15,
 };
+
+const TEXT_ALIGN: Record<TextAlign, number> = { left: 0, center: 1, right: 2 };
+const UTF8_ENCODER = new TextEncoder();
 
 const UPSERT_BYTES = 28;
 const MAX_U8 = 0xff;
@@ -137,6 +143,32 @@ export class BatchBuilder {
     const at = this.#reserveOps(4 + Math.ceil(clip.commands.length / 4) * 4);
     this.#ops.setUint32(at, clip.commands.length, true);
     new Uint8Array(this.#ops.buffer).set(clip.commands, at + 4);
+    return this;
+  }
+
+  upsertText(id: NodeId, options: TextOptions): this {
+    const {
+      fontId,
+      text,
+      fontSize,
+      lineHeight = 0,
+      letterSpacing = 0,
+      maxWidth = 0,
+      align = 'left',
+    } = options;
+    checkImageId(fontId);
+    const utf8 = UTF8_ENCODER.encode(text);
+    this.#upsert(Opcode.UpsertText, id, options, 0, [
+      fontSize,
+      lineHeight,
+      letterSpacing,
+      maxWidth,
+      TEXT_ALIGN[align],
+    ]);
+    const at = this.#reserveOps(8 + Math.ceil(utf8.length / 4) * 4);
+    this.#ops.setUint32(at, fontId, true);
+    this.#ops.setUint32(at + 4, utf8.length, true);
+    new Uint8Array(this.#ops.buffer).set(utf8, at + 8);
     return this;
   }
 

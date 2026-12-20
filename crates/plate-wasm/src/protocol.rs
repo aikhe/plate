@@ -23,6 +23,7 @@
 //! | 7    | `Clear`         | 4                     | none                                       |
 //! | 8    | `UpsertImage`   | 32                    | common, `width, height, u0, v0, u1, v1`     |
 //! | 9    | `UpsertGroup`   | 28 (+ clip commands)  | common (+ clip coordinates)                |
+//! | 10   | `UpsertText`    | 36 + padded UTF-8     | common, `font_size, line_height, letter_spacing, max_width, align`, paints |
 //!
 //! # Upsert records
 //!
@@ -113,6 +114,7 @@ use plate_math::{Affine2D, Color, Vec2};
 use plate_scene::{
     BlendMode, Effect, FillRule, GradientStop, LinearGradient, NodeId, Paint, PathBuilder,
     PathData, RadialGradient, SceneNode, Shape, Stroke, StrokeCap, StrokeJoin, StrokePosition,
+    TextAlign,
 };
 
 pub const OP_UPSERT_FRAME: u8 = 1;
@@ -124,6 +126,7 @@ pub const OP_REMOVE: u8 = 6;
 pub const OP_CLEAR: u8 = 7;
 pub const OP_UPSERT_IMAGE: u8 = 8;
 pub const OP_UPSERT_GROUP: u8 = 9;
+pub const OP_UPSERT_TEXT: u8 = 10;
 
 pub const FLAG_VISIBLE: u8 = 1;
 pub const FLAG_CLIP: u8 = 2;
@@ -161,6 +164,7 @@ pub enum InputError {
     Stroke,
     BlendMode(u8),
     Effect,
+    Text,
 }
 
 impl fmt::Display for InputError {
@@ -179,6 +183,7 @@ impl fmt::Display for InputError {
             Self::Stroke => f.write_str("malformed stroke"),
             Self::BlendMode(code) => write!(f, "unknown blend mode {code}"),
             Self::Effect => f.write_str("malformed effect"),
+            Self::Text => f.write_str("malformed text payload"),
         }
     }
 }
@@ -346,6 +351,27 @@ pub fn decode_path(commands: &[u8], coordinates: &[f32], flags: u8) -> Result<Sh
     decode_path_data(commands, coordinates, flags).map(Shape::Path)
 }
 
+pub fn decode_text(font_id: u32, utf8: &[u8], geometry: &[f32]) -> Result<Shape, InputError> {
+    let text = std::str::from_utf8(utf8)
+        .map_err(|_| InputError::Text)?
+        .to_owned();
+    let [font_size, line_height, letter_spacing, max_width, align_code] = *geometry else {
+        return Err(InputError::Geometry);
+    };
+    let align = decode_choice(align_code)
+        .and_then(TextAlign::from_code)
+        .ok_or(InputError::Text)?;
+    Ok(Shape::Text {
+        font_id,
+        text,
+        font_size,
+        line_height,
+        letter_spacing,
+        max_width: (max_width.is_finite() && max_width > 0.0).then_some(max_width),
+        align,
+    })
+}
+
 /// Floats a list of path commands consumes.
 fn count_coordinates(commands: &[u8]) -> Result<usize, InputError> {
     commands
@@ -492,7 +518,7 @@ impl<'a> Reader<'a> {
         let [opcode, flags, fill_len @ ..] = self.bytes::<4>()?;
         Ok(match opcode {
             OP_UPSERT_FRAME | OP_UPSERT_RECT | OP_UPSERT_ELLIPSE | OP_UPSERT_PATH
-            | OP_UPSERT_IMAGE | OP_UPSERT_GROUP => {
+            | OP_UPSERT_IMAGE | OP_UPSERT_GROUP | OP_UPSERT_TEXT => {
                 self.upsert(opcode, flags, u16::from_le_bytes(fill_len).into())?
             }
             OP_SET_TRANSFORM => Command::SetTransform(
@@ -534,6 +560,13 @@ impl<'a> Reader<'a> {
                     clip_path = Some(decode_path_data(commands, coordinates, flags)?);
                 }
                 Shape::Group
+            }
+            OP_UPSERT_TEXT => {
+                let font_id = u32::from_le_bytes(self.bytes()?);
+                let byte_len = u32::from_le_bytes(self.bytes()?) as usize;
+                let padded = byte_len.checked_next_multiple_of(4);
+                let utf8 = &self.take_ops(padded.ok_or(InputError::EndOfOps)?)?[..byte_len];
+                decode_text(font_id, utf8, self.take_floats(5)?)?
             }
             _ => {
                 let count = u32::from_le_bytes(self.bytes()?) as usize;

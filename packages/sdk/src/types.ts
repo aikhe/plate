@@ -278,6 +278,26 @@ export interface GroupOptions extends Omit<NodeOptions, 'fill' | 'stroke'> {
 /** Chosen by the caller, from 0 to 2^32 - 1. Unrelated to node IDs. */
 export type ImageId = number;
 
+/** Chosen by the caller, from 0 to 2^32 - 1. Unrelated to node IDs. */
+export type FontId = number;
+
+export type TextAlign = 'left' | 'center' | 'right';
+
+/** Resolution-independent GPU text laid out from a font registered with `engine.registerFont`. */
+export interface TextOptions extends NodeOptions {
+  fontId: FontId;
+  text: string;
+  fontSize: number;
+  /** Line height in local units. Omit or pass 0 to use the font's natural line height. */
+  lineHeight?: number;
+  /** Extra horizontal spacing between glyphs in local units. Defaults to 0. */
+  letterSpacing?: number;
+  /** Word-wraps lines to this width when positive. */
+  maxWidth?: number;
+  /** Defaults to `'left'`. */
+  align?: TextAlign;
+}
+
 /** Image spanning `(0, 0)` to `(width, height)`. */
 export interface ImageOptions extends Omit<NodeOptions, 'fill' | 'stroke'> {
   /** From `engine.uploadImage`. Nothing is drawn until that image is there. */

@@ -230,4 +230,23 @@ describe('BatchBuilder', () => {
     expect(ops[7]).toBe(11); // 2 (blur) + 9 (drop-shadow)
     expect(floats.slice(-11)).toEqual([0, 4, 1, 5, 6, 7, 2, 0, 0, 0, Math.fround(128 / 255)]);
   });
+
+  test('writes text command with font id, UTF-8 bytes, and layout floats', () => {
+    const { ops, floats } = encode((batch) =>
+      batch.upsertText(1, {
+        fontId: 7,
+        text: 'Hi!',
+        fontSize: 24,
+        lineHeight: 30,
+        letterSpacing: 1.5,
+        maxWidth: 200,
+        align: 'center',
+        fill: '#f00',
+      }),
+    );
+    expect(ops[0]).toBe(10);
+    // font_id = 7, byte_len = 3, "Hi!\0"
+    expect(ops.slice(28)).toEqual([7, 0, 0, 0, 3, 0, 0, 0, 72, 105, 33, 0]);
+    expect(floats).toEqual([...IDENTITY, 1, 24, 30, 1.5, 200, 1, ...RED]);
+  });
 });

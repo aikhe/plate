@@ -2,7 +2,7 @@ use std::borrow::Cow;
 
 use plate_math::{Aabb, Color, Vec2};
 
-use crate::PathData;
+use crate::{PathData, TextAlign};
 
 /// Local-space geometry. Position shapes with the node's transform.
 #[derive(Clone, Debug, PartialEq)]
@@ -44,6 +44,19 @@ pub enum Shape {
         clip: bool,
         show_checkerboard: bool,
     },
+    /// Resolution-independent GPU text laid out from a registered TrueType/OpenType font.
+    Text {
+        font_id: u32,
+        text: String,
+        font_size: f32,
+        /// Line height in local units. Values `<= 0` use the font's natural metrics.
+        line_height: f32,
+        /// Extra horizontal spacing between glyphs in local units.
+        letter_spacing: f32,
+        /// Word-wraps lines to this width when `Some(w)` with `w > 0`.
+        max_width: Option<f32>,
+        align: TextAlign,
+    },
 }
 
 impl Shape {
@@ -62,12 +75,12 @@ impl Shape {
                 max: Vec2::new(*rx, *ry),
             },
             Self::Path(path) => path.bounds(),
-            Self::Group => Aabb::EMPTY,
+            Self::Group | Self::Text { .. } => Aabb::EMPTY,
         }
     }
 
-    /// The shape as a path, which starts and turns like the same shape in SVG. Images and groups have
-    /// none.
+    /// The shape as a path, which starts and turns like the same shape in SVG. Images, groups, and
+    /// unshaped text nodes have none here (text outlines come from [`Scene::text_path`]).
     pub fn outline(&self) -> Option<Cow<'_, PathData>> {
         match self {
             Self::Rect {
@@ -83,7 +96,7 @@ impl Shape {
             } => Some(Cow::Owned(PathData::rounded_rect(*width, *height, *radii))),
             Self::Ellipse { rx, ry } => Some(Cow::Owned(PathData::ellipse(*rx, *ry))),
             Self::Path(path) => Some(Cow::Borrowed(path)),
-            Self::Image { .. } | Self::Group => None,
+            Self::Image { .. } | Self::Group | Self::Text { .. } => None,
         }
     }
 

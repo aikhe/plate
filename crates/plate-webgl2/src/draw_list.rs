@@ -349,7 +349,7 @@ impl DrawList {
                 resolved,
                 opacity: opacity.min(1.0),
             };
-            self.push_node(&item, node, max_scale);
+            self.push_node(scene, &item, node, max_scale);
         }
         self.close_groups(0);
     }
@@ -522,7 +522,7 @@ impl DrawList {
         }
     }
 
-    fn push_node(&mut self, item: &Item<'_>, node: &SceneNode, max_scale: f32) {
+    fn push_node(&mut self, scene: &Scene, item: &Item<'_>, node: &SceneNode, max_scale: f32) {
         let fill = node.fill.as_ref();
         let stroke = node
             .stroke
@@ -531,6 +531,12 @@ impl DrawList {
         let primitive = match &node.shape {
             Shape::Path(path) => {
                 self.push_path(item, path, fill, stroke, max_scale);
+                return;
+            }
+            Shape::Text { .. } => {
+                if let Some(path) = scene.text_path(item.resolved.id) {
+                    self.push_path(item, path, fill, stroke, max_scale);
+                }
                 return;
             }
             Shape::Image {

@@ -67,19 +67,28 @@ impl SceneNode {
                 && self.opacity < 1.0
     }
 
-    /// Checks if this is drawn curve by curve. All paths are, and so is every other shape with a
-    /// dashed stroke, since dashes follow the length of the outline.
+    /// Checks if this is drawn curve by curve. All paths and text are, and so is every other shape
+    /// with a dashed stroke, since dashes follow the length of the outline.
     pub fn is_drawn_as_path(&self) -> bool {
         let is_dashed = || self.stroke.as_ref().is_some_and(Stroke::is_dashed);
-        matches!(self.shape, Shape::Path(_)) || self.shape.is_paintable() && is_dashed()
+        matches!(self.shape, Shape::Path(_) | Shape::Text { .. })
+            || self.shape.is_paintable() && is_dashed()
     }
 
     /// Local bounds including stroke and layer effects. May overestimate paths with miter joins or
-    /// square caps.
+    /// square caps. For [`Shape::Text`], pass its shaped outline via [`Self::local_bounds_with_outline`].
     pub fn local_bounds(&self) -> Aabb {
-        let mut bounds = self.shape.bounds();
+        self.local_bounds_with_outline(None)
+    }
+
+    /// Like [`Self::local_bounds`], using `text_outline` for [`Shape::Text`] nodes.
+    pub fn local_bounds_with_outline(&self, text_outline: Option<&PathData>) -> Aabb {
+        let mut bounds = match (&self.shape, text_outline) {
+            (Shape::Text { .. }, Some(path)) => path.bounds(),
+            _ => self.shape.bounds(),
+        };
         if let Some(stroke) = self.stroke.as_ref().filter(|_| self.shape.is_paintable()) {
-            let is_path = matches!(self.shape, Shape::Path(_));
+            let is_path = matches!(self.shape, Shape::Path(_) | Shape::Text { .. });
             let reach = match stroke.position {
                 StrokePosition::Outside => stroke.width,
                 // Open paths ignore the position and stay centered.
@@ -104,6 +113,15 @@ impl SceneNode {
 
     /// Checks if a local point touches painted pixels. Frames and images are always solid.
     pub fn contains_local(&self, point: Vec2) -> bool {
+        self.contains_local_with_outline(point, None)
+    }
+
+    /// Like [`Self::contains_local`], using `text_outline` for [`Shape::Text`] nodes.
+    pub fn contains_local_with_outline(
+        &self,
+        point: Vec2,
+        text_outline: Option<&PathData>,
+    ) -> bool {
         let stroke = self.stroke.as_ref();
         let on_dash = |stroke: &Stroke| {
             let outline = self.shape.outline();
@@ -113,6 +131,12 @@ impl SceneNode {
             Shape::Path(path) => {
                 return self.fill.is_some() && path.contains(point)
                     || stroke.is_some_and(|stroke| path.stroke_contains(stroke, point));
+            }
+            Shape::Text { .. } => {
+                return text_outline.is_some_and(|path| {
+                    self.fill.is_some() && path.contains(point)
+                        || stroke.is_some_and(|stroke| path.stroke_contains(stroke, point))
+                });
             }
             Shape::Rect {
                 width,
@@ -144,9 +168,24 @@ impl SceneNode {
     /// one of its dashes, which makes thin strokes easy to pick. Never true without a stroke. Skewed rectangles and ellipses,
     /// and rounded corners stretched unevenly, are approximated.
     pub fn is_near_stroke(&self, point: Vec2, world: &Affine2D, tolerance: f32) -> bool {
+        self.is_near_stroke_with_outline(point, world, tolerance, None)
+    }
+
+    /// Like [`Self::is_near_stroke`], using `text_outline` for [`Shape::Text`] nodes.
+    pub fn is_near_stroke_with_outline(
+        &self,
+        point: Vec2,
+        world: &Affine2D,
+        tolerance: f32,
+        text_outline: Option<&PathData>,
+    ) -> bool {
         let Some(stroke) = self.stroke.as_ref().filter(|stroke| stroke.width > 0.0) else {
             return false;
         };
+        if matches!(self.shape, Shape::Text { .. }) {
+            return text_outline
+                .is_some_and(|outline| outline.is_near_stroke(stroke, point, world, tolerance));
+        }
         if self.is_drawn_as_path() {
             let outline = self.shape.outline();
             return outline
@@ -173,7 +212,9 @@ impl SceneNode {
                 sdf::rounded_rect(stretched, width * scale.x, height * scale.y, radii)
             }
             Shape::Ellipse { rx, ry } => sdf::ellipse(stretched, rx * scale.x, ry * scale.y),
-            Shape::Path(_) | Shape::Image { .. } | Shape::Group => return false,
+            Shape::Path(_) | Shape::Text { .. } | Shape::Image { .. } | Shape::Group => {
+                return false
+            }
         };
         (distance - stroke.middle() * mean_scale).abs() <= tolerance
     }

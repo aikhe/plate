@@ -6,6 +6,7 @@ import {
   type CameraState,
   type Color,
   type EllipseOptions,
+  type FontId,
   type FrameOptions,
   type GridOptions,
   type GroupOptions,
@@ -18,6 +19,7 @@ import {
   type ReadPixelsOptions,
   type RectOptions,
   type RenderStats,
+  type TextOptions,
   type Vec2,
 } from './types.js';
 
@@ -171,6 +173,22 @@ export class PlateEngine {
     this.#images.delete(imageId);
   }
 
+  /**
+   * Registers or replaces a TrueType/OpenType font for `upsertText` nodes. Fonts outlive `clear`
+   * and WebGL context loss.
+   */
+  registerFont(fontId: FontId, data: Uint8Array | ArrayBuffer): void {
+    checkImageId(fontId);
+    const bytes = data instanceof Uint8Array ? data : new Uint8Array(data);
+    this.#engine.register_font(fontId, bytes);
+  }
+
+  /** Removes a registered font. Text nodes using it stop drawing until registered again. */
+  removeFont(fontId: FontId): void {
+    checkImageId(fontId);
+    this.#engine.remove_font(fontId);
+  }
+
   /** Adds or replaces a frame. */
   upsertFrame(id: NodeId, options: FrameOptions): void {
     this.batch((batch) => batch.upsertFrame(id, options));
@@ -199,6 +217,11 @@ export class PlateEngine {
   /** Adds or replaces a group, which other nodes join with `parent`. */
   upsertGroup(id: NodeId, options: GroupOptions = {}): void {
     this.batch((batch) => batch.upsertGroup(id, options));
+  }
+
+  /** Adds or replaces a GPU text node laid out from a font registered with `registerFont`. */
+  upsertText(id: NodeId, options: TextOptions): void {
+    this.batch((batch) => batch.upsertText(id, options));
   }
 
   /** Moves a node. Returns whether anything changed. */

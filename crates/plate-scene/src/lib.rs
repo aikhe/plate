@@ -11,6 +11,7 @@ pub mod sdf;
 mod shape;
 mod spatial_index;
 mod style;
+mod text;
 
 pub use camera::Camera;
 pub use node::{NodeId, SceneNode};
@@ -22,3 +23,4 @@ pub use style::{
     BlendMode, Effect, FillRule, GradientStop, LinearGradient, Paint, RadialGradient, Stroke,
     StrokeCap, StrokeJoin, StrokePosition,
 };
+pub use text::{FontData, FontError, TextAlign};

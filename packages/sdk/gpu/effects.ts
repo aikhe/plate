@@ -82,7 +82,7 @@ export function addEffectChecks() {
         ctx.fillStyle = '#d9534f';
         ctx.fillRect(16, 16, 80, 80);
         ctx.save();
-        ctx.globalCompositeOperation = mode;
+        ctx.globalCompositeOperation = mode as GlobalCompositeOperation;
         ctx.globalAlpha = 0.75;
         ctx.fillStyle = '#337ab7';
         ctx.fillRect(36, 36, 80, 80);

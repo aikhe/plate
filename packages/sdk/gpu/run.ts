@@ -19,8 +19,17 @@ const BROWSERS = [
   '/usr/bin/chromium',
 ];
 
+const FONTS = [
+  process.env.PLATE_FONT,
+  'C:/Windows/Fonts/arial.ttf',
+  'C:/Windows/Fonts/segoeui.ttf',
+  '/System/Library/Fonts/Supplemental/Arial.ttf',
+  '/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf',
+];
+
 const browser = BROWSERS.find((path) => path && existsSync(path));
 if (!browser) throw new Error('No Chromium found. Set PLATE_BROWSER to its path.');
+const fontFile = FONTS.find((path) => path && existsSync(path));
 
 const bundle = await Bun.build({ entrypoints: [join(import.meta.dir, 'page.ts')] });
 const [script] = bundle.outputs;
@@ -36,6 +45,8 @@ const server = Bun.serve({
     }),
     '/page.js': new Response(script, { headers: { 'content-type': 'text/javascript' } }),
     '/plate.wasm': () => new Response(Bun.file(join(import.meta.dir, '../wasm/plate_wasm_bg.wasm'))),
+    '/test-font.ttf': () =>
+      fontFile ? new Response(Bun.file(fontFile)) : new Response(null, { status: 404 }),
     '/favicon.ico': new Response(null, { status: 204 }),
     '/report': async (request) => {
       report.resolve((await request.json()) as Report);
