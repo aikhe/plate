@@ -52,7 +52,12 @@ void main() {
   v_stroke_bands = band_space(a_stroke_bounds, a_shapes.w);
   v_fill = a_fill_linear;
   v_stroke = a_stroke_linear;
-  v_extra = vec4(abs(to_local[0]) + abs(to_local[1]), a_fill_offset.z, a_stroke_offset.z);
+  v_extra = vec4(
+    length(vec2(to_local[0].x, to_local[1].x)),
+    length(vec2(to_local[0].y, to_local[1].y)),
+    a_fill_offset.z,
+    a_stroke_offset.z
+  );
   v_opacity = a_place.z;
   v_shapes = a_shapes;
   v_codes = a_codes;

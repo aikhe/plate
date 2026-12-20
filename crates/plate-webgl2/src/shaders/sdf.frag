@@ -2,6 +2,7 @@ in vec2 v_local;
 in vec2 v_fill_at;
 in vec2 v_stroke_at;
 flat in mat2 v_to_local;
+flat in vec2 v_pixel;
 flat in vec4 v_shape;
 flat in vec4 v_radii;
 flat in vec4 v_fill;
@@ -13,8 +14,13 @@ out vec4 out_color;
 
 const uint FLAG_ELLIPSE = 1u;
 const uint FLAG_CHECKERBOARD = 32u;
+const uint JOIN_MITER = 0u;
 const uint JOIN_ROUND = 1u;
 const uint JOIN_BEVEL = 2u;
+
+// Shapes with a side shorter than this many pixels are measured by area.
+const float THIN_SIZE = 6.0;
+const int THIN_ROWS = 4;
 
 // Both shapes return the signed distance and its gradient. With the gradient, the size of a pixel
 // is exact even where screen-space derivatives of the distance break down.
@@ -91,9 +97,64 @@ vec3 ellipse(vec2 point, vec2 radii) {
   return vec3(dot(p - radii * t, normal), normal * side);
 }
 
-// Pixel coverage at a signed distance in pixels.
-float inside(float distance) {
-  return clamp(0.5 - distance, 0.0, 1.0);
+// How far a corner cuts into the side of a box, `y` away from its tip.
+float corner_inset(float radius, float y) {
+  float rise = max(radius - y, 0.0);
+  return radius - sqrt(max(radius * radius - rise * rise, 0.0));
+}
+
+// Area under the pixel, from rows spread over the part of it that the shape reaches. The distance
+// field only sees the nearest side, which is not enough once others cross the pixel too.
+float thin_coverage(vec2 low, vec2 high, vec4 radii, bool is_ellipse) {
+  float top = max(low.y, v_local.y - v_pixel.y * 0.5);
+  float bottom = min(high.y, v_local.y + v_pixel.y * 0.5);
+  if (bottom <= top) {
+    return 0.0;
+  }
+  float total = 0.0;
+  for (int i = 0; i < THIN_ROWS; i++) {
+    float y = mix(top, bottom, (float(i) + 0.5) / float(THIN_ROWS));
+    float left = low.x;
+    float right = high.x;
+    if (is_ellipse) {
+      float height = y / high.y;
+      right *= sqrt(max(1.0 - height * height, 0.0));
+      left = -right;
+    } else {
+      left += max(corner_inset(radii.x, y - low.y), corner_inset(radii.w, high.y - y));
+      right -= max(corner_inset(radii.y, y - low.y), corner_inset(radii.z, high.y - y));
+    }
+    total += max(min(right, v_local.x + v_pixel.x * 0.5) - max(left, v_local.x - v_pixel.x * 0.5), 0.0);
+  }
+  return total * (bottom - top) / (v_pixel.x * v_pixel.y * float(THIN_ROWS));
+}
+
+// Pixel coverage of the shape with every side moved out by `reach`. Takes how many pixels the shape
+// is away, and how many the nearest side is along each axis.
+float coverage_within(float reach, float distance, vec2 side_distance, float per_unit) {
+  // The distance alone takes square corners for sides that go on.
+  vec2 share = clamp(0.5 - side_distance + reach / v_pixel, 0.0, 1.0);
+  return min(clamp(0.5 - distance + reach * per_unit, 0.0, 1.0), share.x * share.y);
+}
+
+// Like coverage_within, for shapes that may be too thin for it.
+float exact_coverage_within(float reach, float distance, vec2 side_distance, float per_unit) {
+  bool is_ellipse = (v_codes.x & FLAG_ELLIPSE) != 0u;
+  vec2 low = (is_ellipse ? -v_shape.xy : vec2(0.0)) - reach;
+  vec2 high = v_shape.xy + reach;
+  vec2 sides = (high - low) / v_pixel;
+  float shortest = min(sides.x, sides.y);
+  if (shortest <= 0.0) {
+    return 0.0;
+  }
+  // Moving the sides of a long ellipse does not give another ellipse.
+  if ((is_ellipse && reach != 0.0 ? max(sides.x, sides.y) : shortest) < THIN_SIZE) {
+    bool is_mitered = ((v_codes.x >> 3u) & 3u) == JOIN_MITER;
+    bvec4 is_square = bvec4(uvec4(lessThanEqual(v_radii, vec4(0.0))) * uint(is_mitered));
+    vec4 radii = mix(max(v_radii + reach, 0.0), vec4(0.0), is_square);
+    return thin_coverage(low, high, radii, is_ellipse);
+  }
+  return coverage_within(reach, distance, side_distance, per_unit);
 }
 
 void main() {
@@ -106,16 +167,27 @@ void main() {
   vec3 field = is_ellipse ? ellipse(v_local, size) : rounded_rect(v_local, size, v_radii, join);
   float per_unit = 1.0 / length(field.yz * v_to_local);
   float distance = field.x * per_unit;
-  float width = v_shape.z * per_unit;
-  float thickness = min(size.x, size.y) * (is_ellipse ? 2.0 : 1.0) * per_unit;
+  vec2 side_distance = (is_ellipse ? abs(v_local) - size : max(-v_local, v_local - size)) / v_pixel;
 
-  // The second term takes away the far side of shapes thinner than a pixel.
-  float fill_coverage = inside(distance) - inside(distance + thickness);
-  float stroke_coverage = 0.0;
-  if (width > 0.0) {
-    float outer = position == STROKE_INSIDE ? 0.0 : position == STROKE_OUTSIDE ? width : width * 0.5;
-    stroke_coverage = inside(distance - outer) - inside(distance - outer + width);
+  float width = v_shape.z;
+  float outer = position == STROKE_INSIDE ? 0.0 : position == STROKE_OUTSIDE ? width : width * 0.5;
+  float inner = outer - width;
+  vec2 sides = (size * (is_ellipse ? 2.0 : 1.0) + inner * 2.0) / v_pixel;
+
+  float fill_coverage;
+  float stroke_coverage;
+  if (min(sides.x, sides.y) < THIN_SIZE) {
+    fill_coverage = exact_coverage_within(0.0, distance, side_distance, per_unit);
+    stroke_coverage =
+      exact_coverage_within(outer, distance, side_distance, per_unit) -
+      exact_coverage_within(inner, distance, side_distance, per_unit);
+  } else {
+    fill_coverage = coverage_within(0.0, distance, side_distance, per_unit);
+    stroke_coverage =
+      coverage_within(outer, distance, side_distance, per_unit) -
+      coverage_within(inner, distance, side_distance, per_unit);
   }
+  stroke_coverage = max(stroke_coverage, 0.0);
 
   vec4 fill = paint_color(v_codes.y, v_fill, v_fill_at, v_extra.x);
   if ((flags & FLAG_CHECKERBOARD) != 0u) {

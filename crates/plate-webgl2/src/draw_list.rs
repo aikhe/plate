@@ -17,8 +17,9 @@ use crate::instance::{
 /// Zooming in by more than this rebuilds the list, which culls again and refines curves.
 const MAX_ZOOM_IN: f32 = 2.0;
 
-/// Nodes narrower and shorter than this many device pixels are not drawn.
-const MIN_NODE_SIZE: f32 = 0.35;
+/// Nodes narrower and shorter than this many device pixels are not drawn. They would cover less than
+/// 2% of a pixel.
+const MIN_NODE_SIZE: f32 = 0.125;
 
 /// How far the camera may move before the list is rebuilt.
 #[derive(Clone, Copy, Debug)]
@@ -880,7 +881,7 @@ mod tests {
         scene.insert(frame(Affine2D::scale(0.1, 0.1)));
         let mut list = DrawList::default();
         let mut camera = camera();
-        for (zoom, drawn) in [(0.03, 2), (0.04, 2), (0.07, 3)] {
+        for (zoom, drawn) in [(0.01, 2), (0.012, 2), (0.021, 3)] {
             camera.zoom = zoom;
             list.update(&mut scene, &camera, Slack::LIVE, LIMIT);
             assert_eq!(list.sdf.len(), drawn, "{zoom}");

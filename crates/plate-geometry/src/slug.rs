@@ -6,6 +6,12 @@ use crate::{BandAtlas, CurveAtlas, ATLAS_WIDTH};
 /// Most bands a shape can have along each axis.
 pub const MAX_BANDS: u32 = 32;
 
+/// Shapes with a side shorter than this many pixels are measured by area, instead of with one ray
+/// along each axis.
+pub const THIN_SIZE: f32 = 3.0;
+/// Rays per pixel for those shapes.
+pub const THIN_RAYS: u8 = 4;
+
 /// Curve and band textures shared by all packed shapes.
 ///
 /// A shape takes one contiguous run of band texels:
@@ -156,64 +162,117 @@ fn assign_bands(curves: &[QuadBezier], min: f32, max: f32, count: u32) -> Vec<Ve
 
 /// Reference version of the Slug fragment shader. Returns antialiased coverage in `0..=1`.
 ///
-/// Reads the packed textures exactly as the GPU does. `pixels_per_unit` is `1 / fwidth(point)`.
+/// Reads the packed textures exactly as the GPU does. `pixels_per_unit` is one over the size of a
+/// pixel in local units.
 pub fn eval_slug_coverage(
     atlas: &SlugAtlas,
     shape: &SlugShapeHandle,
     point: Vec2,
     pixels_per_unit: Vec2,
 ) -> f32 {
-    let from_min = (point - shape.bounds.min).max(Vec2::ZERO);
-    let scale = shape.band_scale();
-    let h_band = ((from_min.y * scale.y) as u32).min(shape.h_bands - 1);
-    let v_band = ((from_min.x * scale.x) as u32).min(shape.v_bands - 1);
+    let width = shape.bounds.width() * pixels_per_unit.x;
+    let height = shape.bounds.height() * pixels_per_unit.y;
+    if width.min(height) < THIN_SIZE {
+        return thin_coverage(atlas, shape, point, pixels_per_unit, height < width);
+    }
 
-    let (x_cover, x_weight) = ray_coverage(
-        atlas,
-        shape.band_offset + h_band,
-        pixels_per_unit.x,
-        |curve| curve.translate(-point),
-    );
-    // Swapping axes mirrors the curve, which flips the winding sign.
-    let (y_cover, y_weight) = ray_coverage(
-        atlas,
-        shape.band_offset + shape.h_bands + v_band,
-        pixels_per_unit.y,
-        |curve| curve.translate(-point).transpose(),
-    );
-    let y_cover = -y_cover;
+    let x = ray_coverage(atlas, shape, point, pixels_per_unit, false);
+    let y = ray_coverage(atlas, shape, point, pixels_per_unit, true);
+    let weighted = (x.coverage * x.weight + y.coverage * y.weight).abs()
+        / (x.weight + y.weight).max(1.0 / 65536.0);
+    filled(
+        shape.fill_rule,
+        weighted.max(x.coverage.abs().min(y.coverage.abs())),
+    )
+}
 
-    let weighted =
-        (x_cover * x_weight + y_cover * y_weight).abs() / (x_weight + y_weight).max(1.0 / 65536.0);
-    let coverage = weighted.max(x_cover.abs().min(y_cover.abs()));
-    match shape.fill_rule {
-        FillRule::NonZero => coverage.min(1.0),
-        FillRule::EvenOdd => 1.0 - (1.0 - (coverage * 0.5).fract() * 2.0).abs(),
+/// Area of a shape within a pixel, for shapes so thin that rays through the pixel's center miss them
+/// or take them for longer ones. Casts rays along their short side. They spread over
+/// the part of the pixel that the bounds reach.
+fn thin_coverage(
+    atlas: &SlugAtlas,
+    shape: &SlugShapeHandle,
+    point: Vec2,
+    pixels_per_unit: Vec2,
+    vertical: bool,
+) -> f32 {
+    let Aabb { min, max } = shape.bounds;
+    let (center, scale, min, max) = if vertical {
+        (point.x, pixels_per_unit.x, min.x, max.x)
+    } else {
+        (point.y, pixels_per_unit.y, min.y, max.y)
+    };
+    let low = min.max(center - 0.5 / scale);
+    let high = max.min(center + 0.5 / scale);
+    if high <= low {
+        return 0.0;
+    }
+    let total: f32 = (0..THIN_RAYS)
+        .map(|i| {
+            let at = low + (high - low) * (f32::from(i) + 0.5) / f32::from(THIN_RAYS);
+            let from = if vertical {
+                Vec2::new(at, point.y)
+            } else {
+                Vec2::new(point.x, at)
+            };
+            let ray = ray_coverage(atlas, shape, from, pixels_per_unit, vertical);
+            filled(shape.fill_rule, ray.coverage.abs())
+        })
+        .sum();
+    total * (high - low) * scale / f32::from(THIN_RAYS)
+}
+
+/// Applies a fill rule to how often a ray is inside.
+fn filled(fill_rule: FillRule, winding: f32) -> f32 {
+    match fill_rule {
+        FillRule::NonZero => winding.min(1.0),
+        FillRule::EvenOdd => 1.0 - (1.0 - (winding * 0.5).fract() * 2.0).abs(),
     }
 }
 
-/// Walks one band along +X from the origin. Returns the signed coverage, and how much to trust it
-/// based on how close the nearest crossing is to the pixel center.
+/// What a ray through a pixel finds.
+struct RayCoverage {
+    /// Share of the pixel's width that is inside, with the sign of the winding.
+    coverage: f32,
+    /// How much to trust it, based on how close the nearest crossing is to the middle.
+    weight: f32,
+}
+
+/// Walks one band along +X from a point, or along +Y when `vertical`.
 fn ray_coverage(
     atlas: &SlugAtlas,
-    header: u32,
-    pixels_per_unit: f32,
-    to_ray_space: impl Fn(QuadBezier) -> QuadBezier,
-) -> (f32, f32) {
-    let [count, list_offset, ..] = atlas.bands.texel(header);
+    shape: &SlugShapeHandle,
+    point: Vec2,
+    pixels_per_unit: Vec2,
+    vertical: bool,
+) -> RayCoverage {
+    let from_min = (point - shape.bounds.min).max(Vec2::ZERO);
+    let scale = shape.band_scale();
+    let (header, pixels_per_unit) = if vertical {
+        let band = ((from_min.x * scale.x) as u32).min(shape.v_bands - 1);
+        (shape.h_bands + band, pixels_per_unit.y)
+    } else {
+        let band = ((from_min.y * scale.y) as u32).min(shape.h_bands - 1);
+        (band, pixels_per_unit.x)
+    };
+    let [count, list_offset, ..] = atlas.bands.texel(shape.band_offset + header);
     let mut coverage = 0.0;
     let mut weight = 0.0f32;
+    let mut cross = |x: f32| {
+        weight = weight.max(1.0 - x.abs() * 2.0);
+        (x + 0.5).clamp(0.0, 1.0)
+    };
 
     for reference in list_offset..list_offset + count {
         let [x, y, ..] = atlas.bands.texel(reference);
         let index = y * ATLAS_WIDTH + x;
         let [x0, y0, x1, y1] = atlas.curves.texel(index);
         let [x2, y2, ..] = atlas.curves.texel(index + 1);
-        let curve = to_ray_space(QuadBezier::new(
-            Vec2::new(x0, y0),
-            Vec2::new(x1, y1),
-            Vec2::new(x2, y2),
-        ));
+        let mut curve = QuadBezier::new(Vec2::new(x0, y0), Vec2::new(x1, y1), Vec2::new(x2, y2))
+            .translate(-point);
+        if vertical {
+            curve = curve.transpose();
+        }
 
         if curve.p0.x.max(curve.p1.x).max(curve.p2.x) * pixels_per_unit < -0.5 {
             break;
@@ -224,15 +283,17 @@ fn ray_coverage(
         }
         let [first, second] = curve.solve_horizontal().map(|x| x * pixels_per_unit);
         if code & ROOT_FIRST != 0 {
-            coverage += (first + 0.5).clamp(0.0, 1.0);
-            weight = weight.max((1.0 - first.abs() * 2.0).clamp(0.0, 1.0));
+            coverage += cross(first);
         }
         if code & ROOT_SECOND != 0 {
-            coverage -= (second + 0.5).clamp(0.0, 1.0);
-            weight = weight.max((1.0 - second.abs() * 2.0).clamp(0.0, 1.0));
+            coverage -= cross(second);
         }
     }
-    (coverage, weight)
+    // Swapping axes mirrors the curve, which flips the winding sign.
+    RayCoverage {
+        coverage: if vertical { -coverage } else { coverage },
+        weight,
+    }
 }
 
 #[cfg(test)]
@@ -333,6 +394,107 @@ mod tests {
             assert!((at(0.0) - 0.5).abs() < 0.05, "{} at {zoom}", at(0.0));
             assert!(at(-0.75) > 0.99);
             assert!(at(0.75) < 0.01);
+        }
+    }
+
+    /// Area of a path within each pixel of a square, by supersampling.
+    fn pixel_areas(path: &PathData, side: u8) -> Vec<(Vec2, f32)> {
+        const SAMPLES: u8 = 16;
+        let curves = path.to_quad_beziers(1e-3);
+        let at = |i: u8| (f32::from(i) + 0.5) / f32::from(SAMPLES) - 0.5;
+        let area = |pixel: Vec2| {
+            let samples = (0..SAMPLES).flat_map(|x| (0..SAMPLES).map(move |y| v(at(x), at(y))));
+            let inside = samples
+                .filter(|offset| {
+                    path.fill_rule
+                        .contains(winding_number(&curves, pixel + *offset))
+                })
+                .count();
+            inside as f32 / (f32::from(SAMPLES) * f32::from(SAMPLES))
+        };
+        (0..side)
+            .flat_map(|x| (0..side).map(move |y| v(f32::from(x) + 0.5, f32::from(y) + 0.5)))
+            .map(|pixel| (pixel, area(pixel)))
+            .collect()
+    }
+
+    fn polygon(points: &[Vec2]) -> PathData {
+        let mut builder = PathBuilder::new();
+        builder.move_to(points[0]);
+        for point in &points[1..] {
+            builder.line_to(*point);
+        }
+        builder.close().build()
+    }
+
+    fn square(center: Vec2, size: f32) -> PathData {
+        let half = size * 0.5;
+        polygon(&[
+            center + v(-half, -half),
+            center + v(half, -half),
+            center + v(half, half),
+            center + v(-half, half),
+        ])
+    }
+
+    #[test]
+    fn tiny_shapes_cover_their_area() {
+        let blob = |center: Vec2, size: f32| {
+            let [a, b, c] =
+                [(-0.5, -0.5), (0.5, -0.2), (0.0, 0.5)].map(|(x, y)| center + v(x, y) * size);
+            PathBuilder::new()
+                .move_to(a)
+                .quad_to(center + v(0.4, -0.5) * size, b)
+                .quad_to(center + v(0.5, 0.5) * size, c)
+                .close()
+                .build()
+        };
+        for size in [0.25, 0.5, 1.0, 1.5, 2.0] {
+            for step in 0..16u8 {
+                let center = v(
+                    4.0 + f32::from(step % 4) / 4.0,
+                    4.0 + f32::from(step) / 16.0,
+                );
+                for path in [square(center, size), blob(center, size)] {
+                    let mut atlas = SlugAtlas::default();
+                    let shape = pack(&mut atlas, &path);
+                    for (pixel, area) in pixel_areas(&path, 9) {
+                        let coverage = eval_slug_coverage(&atlas, &shape, pixel, UNIT);
+                        assert!(
+                            (coverage - area).abs() < 0.07,
+                            "{size} at {pixel:?}: {coverage} vs {area}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn shapes_sharing_edges_leave_no_seams() {
+        // Columns that get wider, so thin ones touch ones that are not.
+        let edges = [0.0, 0.7, 1.9, 4.5, 8.2, 14.0];
+        let mut atlas = SlugAtlas::default();
+        let mut shapes = Vec::new();
+        for x in edges.windows(2) {
+            for y in edges.windows(2) {
+                let corners = [v(x[0], y[0]), v(x[1], y[0]), v(x[1], y[1]), v(x[0], y[1])];
+                // Two triangles per cell add diagonal seams.
+                for points in [[0, 1, 2], [0, 2, 3]] {
+                    let path = polygon(&points.map(|i| corners[i] + v(2.3, 2.6)));
+                    shapes.push(pack(&mut atlas, &path));
+                }
+            }
+        }
+        for x in 3..16u8 {
+            for y in 3..16u8 {
+                let pixel = v(f32::from(x) + 0.5, f32::from(y) + 0.5);
+                let total: f32 = shapes
+                    .iter()
+                    .map(|shape| eval_slug_coverage(&atlas, shape, pixel, UNIT))
+                    .sum();
+                assert!((total - 1.0).abs() < 0.25, "{pixel:?}: {total}");
+            }
         }
     }
 

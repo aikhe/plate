@@ -21,6 +21,8 @@ const uint ROOT_FIRST = 0x0001u;
 const uint ROOT_SECOND = 0x0100u;
 const uint INFO_EVEN_ODD = 0x10000u;
 const uint INFO_PRESENT = 0x20000u;
+const float THIN_SIZE = 3.0;
+const int THIN_RAYS = 4;
 
 uvec2 band_texel(uint index) {
   return texelFetch(u_bands, ivec2(index % ATLAS_WIDTH, index / ATLAS_WIDTH), 0).xy;
@@ -54,16 +56,19 @@ vec2 solve_horizontal(vec2 p0, vec2 p1, vec2 p2) {
   return (a.x * t - b.x * 2.0) * t + p0.x;
 }
 
-// Walks one band along +X, or +Y when vertical. Returns the signed coverage and its weight.
-vec2 ray_coverage(uint header, float pixels_per_unit, bool vertical) {
-  uvec2 list = band_texel(header);
+// Port of plate_geometry::slug::ray_coverage. Returns the signed coverage and its weight.
+vec2 ray_coverage(uint band_offset, uvec2 count, vec4 bands, vec2 point, bool vertical) {
+  vec2 band_position = max(point - bands.xy, 0.0) * bands.zw;
+  uvec2 band = min(uvec2(min(band_position, 255.0)), count - 1u);
+  uvec2 list = band_texel(band_offset + (vertical ? count.y + band.x : band.y));
+  float pixels_per_unit = 1.0 / (vertical ? v_extra.y : v_extra.x);
   float coverage = 0.0;
   float weight = 0.0;
 
   for (uint i = 0u; i < list.x; i++) {
     ivec2 at = ivec2(band_texel(list.y + i));
-    vec4 p01 = texelFetch(u_curves, at, 0) - v_local.xyxy;
-    vec2 p2 = texelFetch(u_curves, at + ivec2(1, 0), 0).xy - v_local;
+    vec4 p01 = texelFetch(u_curves, at, 0) - point.xyxy;
+    vec2 p2 = texelFetch(u_curves, at + ivec2(1, 0), 0).xy - point;
     if (vertical) {
       p01 = p01.yxwz;
       p2 = p2.yx;
@@ -86,7 +91,34 @@ vec2 ray_coverage(uint header, float pixels_per_unit, bool vertical) {
       weight = max(weight, clamp(1.0 - abs(root.y) * 2.0, 0.0, 1.0));
     }
   }
-  return vec2(coverage, weight);
+  // Swapping axes mirrors the curve, which flips the winding sign.
+  return vec2(vertical ? -coverage : coverage, weight);
+}
+
+// Applies a fill rule to how often a ray is inside.
+float filled(uint info, float winding) {
+  if ((info & INFO_EVEN_ODD) != 0u) {
+    return 1.0 - abs(1.0 - fract(winding * 0.5) * 2.0);
+  }
+  return min(winding, 1.0);
+}
+
+// Port of plate_geometry::slug::thin_coverage.
+float thin_coverage(uint band_offset, uint info, uvec2 count, vec4 bands, vec2 size, bool vertical) {
+  vec2 low = max(v_local - v_extra.xy * 0.5, bands.xy);
+  vec2 high = min(v_local + v_extra.xy * 0.5, bands.xy + size);
+  vec2 reached = (high - low) / v_extra.xy;
+  float share = vertical ? reached.x : reached.y;
+  if (share <= 0.0) {
+    return 0.0;
+  }
+  float total = 0.0;
+  for (int i = 0; i < THIN_RAYS; i++) {
+    vec2 at = mix(low, high, (float(i) + 0.5) / float(THIN_RAYS));
+    vec2 from = vertical ? vec2(at.x, v_local.y) : vec2(v_local.x, at.y);
+    total += filled(info, abs(ray_coverage(band_offset, count, bands, from, vertical).x));
+  }
+  return total * share / float(THIN_RAYS);
 }
 
 // Port of plate_geometry::eval_slug_coverage.
@@ -95,20 +127,20 @@ float slug_coverage(uint band_offset, uint info, vec4 bands) {
     return 0.0;
   }
   uvec2 count = uvec2((info >> 8u) & 255u, info & 255u);
-  vec2 band_position = max(v_local - bands.xy, 0.0) * bands.zw;
-  uvec2 band = min(uvec2(min(band_position, 255.0)), count - 1u);
-
-  vec2 x = ray_coverage(band_offset + band.y, 1.0 / v_extra.x, false);
-  vec2 y = ray_coverage(band_offset + count.y + band.x, 1.0 / v_extra.y, true);
-  // Swapping axes mirrors the curve, which flips the winding sign.
-  y.x = -y.x;
-
-  float weighted = abs(x.x * x.y + y.x * y.y) / max(x.y + y.y, 1.0 / 65536.0);
-  float coverage = max(weighted, min(abs(x.x), abs(y.x)));
-  if ((info & INFO_EVEN_ODD) != 0u) {
-    return 1.0 - abs(1.0 - fract(coverage * 0.5) * 2.0);
+  // Outlines without a size have no bands per unit.
+  vec2 size = vec2(
+    bands.z > 0.0 ? float(count.x) / bands.z : 0.0,
+    bands.w > 0.0 ? float(count.y) / bands.w : 0.0
+  );
+  vec2 pixels = size / v_extra.xy;
+  if (min(pixels.x, pixels.y) < THIN_SIZE) {
+    return thin_coverage(band_offset, info, count, bands, size, pixels.y < pixels.x);
   }
-  return min(coverage, 1.0);
+
+  vec2 x = ray_coverage(band_offset, count, bands, v_local, false);
+  vec2 y = ray_coverage(band_offset, count, bands, v_local, true);
+  float weighted = abs(x.x * x.y + y.x * y.y) / max(x.y + y.y, 1.0 / 65536.0);
+  return filled(info, max(weighted, min(abs(x.x), abs(y.x))));
 }
 
 void main() {

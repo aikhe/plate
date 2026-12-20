@@ -53,7 +53,7 @@ mod tests {
         Attribute, ImageInstance, Instance, SdfInstance, SlugInstance, FLAG_CHECKERBOARD,
         FLAG_ELLIPSE, INFO_EVEN_ODD, INFO_PRESENT,
     };
-    use plate_geometry::{ATLAS_WIDTH, GRADIENT_COLS, GRADIENT_WIDTH};
+    use plate_geometry::{ATLAS_WIDTH, GRADIENT_COLS, GRADIENT_WIDTH, THIN_RAYS, THIN_SIZE};
     use plate_math::{ROOT_FIRST, ROOT_SECOND};
 
     /// What follows `prefix` on every line starting with it.
@@ -121,6 +121,8 @@ mod tests {
             format!("ROOT_SECOND = {ROOT_SECOND:#06x}u"),
             format!("INFO_EVEN_ODD = {INFO_EVEN_ODD:#x}u"),
             format!("INFO_PRESENT = {INFO_PRESENT:#x}u"),
+            format!("THIN_SIZE = {THIN_SIZE:?}"),
+            format!("THIN_RAYS = {THIN_RAYS}"),
         ] {
             assert!(SLUG.fragment.contains(&constant), "{constant}");
         }

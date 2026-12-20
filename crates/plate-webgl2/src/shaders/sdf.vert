@@ -17,6 +17,8 @@ out vec2 v_local;
 out vec2 v_fill_at;
 out vec2 v_stroke_at;
 flat out mat2 v_to_local;
+// Size of a pixel along the local axes.
+flat out vec2 v_pixel;
 // Size, stroke width, opacity.
 flat out vec4 v_shape;
 flat out vec4 v_radii;
@@ -35,6 +37,10 @@ void main() {
   vec2 low = (a_codes.x & 1u) != 0u ? -size : vec2(0.0);
 
   v_to_local = pixel_to_local(linear);
+  v_pixel = vec2(
+    length(vec2(v_to_local[0].x, v_to_local[1].x)),
+    length(vec2(v_to_local[0].y, v_to_local[1].y))
+  );
   v_local = quad_corner(low - reach, size + reach, v_to_local);
   v_fill_at = mat2(a_fill_linear.xy, a_fill_linear.zw) * v_local + a_fill_offset.xy;
   v_stroke_at = mat2(a_stroke_linear.xy, a_stroke_linear.zw) * v_local + a_stroke_offset.xy;
