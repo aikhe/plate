@@ -24,7 +24,7 @@ See [docs/architecture.md](docs/architecture.md) for atlas layouts, shader contr
 | --- | --- |
 | **Primitives** | Clipping `Frame` (with optional corner radii and checkerboard), `Group` with isolated opacity, `Image` (UV crop, smooth or pixelated), `Rect` (4 independent corner radii), `Ellipse`, `Path` (lines, quadratic & cubic Béziers, holes) |
 | **Fills** | Solid RGBA, linear gradients, radial gradients with focal point and `gradientTransform`, `nonzero` and `evenodd` fill rules |
-| **Strokes** | `center`, `inside`, and `outside` alignment; `miter`, `round`, and `bevel` joins; `butt`, `round`, and `square` caps |
+| **Strokes** | `center`, `inside`, and `outside` alignment; `miter`, `round`, and `bevel` joins; `butt`, `round`, and `square` caps; SVG `dashArray` and `dashOffset` on every shape |
 | **Camera & queries** | Screen/world transforms, zoom-at-cursor, `fitScene`, frustum culling, exact SDF/winding `hitTest` and `hitTestAll` with stroke tolerance, marquee `queryRect` |
 | **Output** | `HTMLCanvasElement` or `OffscreenCanvas`, straight RGBA `readPixels` |
 | **Scale & editing** | Batched binary WASM command buffer, incremental `setTransform`, offscreen FBO layer cache (`setInteractive`), 3-layer drag cache (`setActiveNodes`) |

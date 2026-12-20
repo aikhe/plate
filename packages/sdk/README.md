@@ -65,6 +65,20 @@ engine.upsertRect(2, { parent: 1, width: 80, height: 80, fill: '#00f' });
 engine.upsertRect(3, { parent: 1, width: 80, height: 80, fill: '#f00' });
 ```
 
+## Dashes
+
+`dashArray` and `dashOffset` work like in SVG, on every shape that takes a stroke. Every dash gets the stroke's caps, and joins where it turns a corner.
+
+```ts
+engine.upsertEllipse(4, {
+  rx: 60,
+  ry: 40,
+  stroke: { paint: '#000', width: 4, cap: 'round', dashArray: [12, 8], dashOffset: -4 },
+});
+```
+
+Hit tests skip the gaps. Pass a tolerance to pick a dashed stroke between its dashes.
+
 ## Images
 
 Upload an image once, then show it in any number of nodes. Sources are image elements, canvases, `ImageBitmap`s, `ImageData`, or `{ width, height, data }` with straight RGBA bytes.

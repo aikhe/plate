@@ -30,6 +30,10 @@ All passes blend with `gl.blendFunc(ONE, ONE_MINUS_SRC_ALPHA)` over premultiplie
 - **Mask** ([mask.frag](../crates/plate-webgl2/src/shaders/mask.frag)): Stencil mask for rotated and rounded clipping frames (square, axis-aligned frames use `gl.scissor`). Stencil edges are not antialiased.
 - **Blit** ([blit.frag](../crates/plate-webgl2/src/shaders/blit.frag)): Copies layers to the screen, and faded groups to what is below them.
 
+### Dashed strokes
+
+[dash.rs](../crates/plate-scene/src/dash.rs) cuts every subpath by its exact arc length, and [stroke.rs](../crates/plate-geometry/src/stroke.rs) then expands each dash like an open path, so caps, joins, and stroke positions need no special cases in the shaders. Hit tests walk the same dashes. A distance field does not tell how far along an outline a pixel is, so dashed rects, ellipses, and frame borders are drawn as paths. Solid ones stay on the SDF shader.
+
 ### Isolated opacity
 
 A `Frame` or `Group` with an opacity between 0 and 1 fades as a whole. [draw_list.rs](../crates/plate-webgl2/src/draw_list.rs) wraps its content in `PushGroup` and `PopGroup`, and the renderer draws what is between them into a buffer from [scratch.rs](../crates/plate-webgl2/src/scratch.rs), then copies that back with the group's opacity. Groups with fewer than two visible items are resolved while building the list, so they cost no buffer and do not split batches.
