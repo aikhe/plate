@@ -22,7 +22,7 @@
 //! | 6    | `Remove`        | 12                    | none                                       |
 //! | 7    | `Clear`         | 4                     | none                                       |
 //! | 8    | `UpsertImage`   | 32                    | common, `width, height, u0, v0, u1, v1`     |
-//! | 9    | `UpsertGroup`   | 28                    | common                                     |
+//! | 9    | `UpsertGroup`   | 28 (+ clip commands)  | common (+ clip coordinates)                |
 //!
 //! # Upsert records
 //!
@@ -54,10 +54,10 @@
 //! | Bit | Applies to | Meaning                                               |
 //! |-----|------------|-------------------------------------------------------|
 //! | 1   | all        | visible                                               |
-//! | 2   | frame      | clips its children                                    |
+//! | 2   | frame/group | clips its children (groups follow with path commands & coordinates) |
 //! | 4   | frame      | shows a transparency checkerboard                     |
 //! | 8   | frame      | has a background. Without it, `r, g, b, a` is ignored |
-//! | 16  | path       | fills with the even-odd rule instead of nonzero       |
+//! | 16  | path/group | fills (or clips) with the even-odd rule instead of nonzero |
 //! | 32  | image      | keeps pixels crisp instead of smoothing them          |
 //!
 //! Floats, in this order:
@@ -304,7 +304,11 @@ pub fn decode_image(image_id: u32, geometry: &[f32], flags: u8) -> Result<Shape,
     })
 }
 
-pub fn decode_path(commands: &[u8], coordinates: &[f32], flags: u8) -> Result<Shape, InputError> {
+pub fn decode_path_data(
+    commands: &[u8],
+    coordinates: &[f32],
+    flags: u8,
+) -> Result<PathData, InputError> {
     if coordinates.len() != count_coordinates(commands)? {
         return Err(InputError::PathCoordinates);
     }
@@ -330,8 +334,11 @@ pub fn decode_path(commands: &[u8], coordinates: &[f32], flags: u8) -> Result<Sh
     } else {
         FillRule::NonZero
     };
-    let path: PathData = builder.fill_rule(fill_rule).build();
-    Ok(Shape::Path(path))
+    Ok(builder.fill_rule(fill_rule).build())
+}
+
+pub fn decode_path(commands: &[u8], coordinates: &[f32], flags: u8) -> Result<Shape, InputError> {
+    decode_path_data(commands, coordinates, flags).map(Shape::Path)
 }
 
 /// Floats a list of path commands consumes.
@@ -472,6 +479,7 @@ impl<'a> Reader<'a> {
 
         let transform = self.take_floats(6)?;
         let opacity = self.take_floats(1)?[0];
+        let mut clip_path = None;
         let shape = match opcode {
             OP_UPSERT_FRAME => decode_frame(self.take_floats(10)?, flags)?,
             OP_UPSERT_RECT => decode_rect(self.take_floats(6)?)?,
@@ -480,7 +488,16 @@ impl<'a> Reader<'a> {
                 let image_id = u32::from_le_bytes(self.bytes()?);
                 decode_image(image_id, self.take_floats(6)?, flags)?
             }
-            OP_UPSERT_GROUP => Shape::Group,
+            OP_UPSERT_GROUP => {
+                if flags & FLAG_CLIP != 0 {
+                    let count = u32::from_le_bytes(self.bytes()?) as usize;
+                    let padded = count.checked_next_multiple_of(4);
+                    let commands = &self.take_ops(padded.ok_or(InputError::EndOfOps)?)?[..count];
+                    let coordinates = self.take_floats(count_coordinates(commands)?)?;
+                    clip_path = Some(decode_path_data(commands, coordinates, flags)?);
+                }
+                Shape::Group
+            }
             _ => {
                 let count = u32::from_le_bytes(self.bytes()?) as usize;
                 let padded = count.checked_next_multiple_of(4);
@@ -498,7 +515,9 @@ impl<'a> Reader<'a> {
             fill: self.take_floats(fill_len)?,
             stroke: self.take_floats(stroke_len)?,
         };
-        Ok(Command::Upsert(id, node.decode(shape)?))
+        let mut decoded = node.decode(shape)?;
+        decoded.clip_path = clip_path;
+        Ok(Command::Upsert(id, decoded))
     }
 
     fn u64(&mut self) -> Result<u64, InputError> {

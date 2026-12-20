@@ -500,6 +500,8 @@ struct OpenGroup {
     opacity: f32,
     /// Pixels it may touch, as a scissor box.
     area: [i32; 4],
+    /// Optional Slug instance whose alpha masks this group before it is copied back.
+    clip_mask: Option<usize>,
 }
 
 impl Gpu {
@@ -909,7 +911,12 @@ impl Gpu {
                     });
                     if let Some(area) = started {
                         let opacity = group.opacity;
-                        open.push(OpenGroup { opacity, area });
+                        let clip_mask = group.clip_mask;
+                        open.push(OpenGroup {
+                            opacity,
+                            area,
+                            clip_mask,
+                        });
                     } else {
                         skipped = 1;
                         // A failed attempt may have unbound it.
@@ -920,8 +927,13 @@ impl Gpu {
                 }
                 DrawCommand::PopGroup => {
                     if let Some(group) = open.pop() {
-                        self.bind_level(gl, open.len(), target);
-                        draw_calls += self.finish_group(gl, view, &group, open.len());
+                        let depth = open.len();
+                        if let Some(mask_index) = group.clip_mask {
+                            draw_calls +=
+                                self.apply_group_mask(gl, view, &group, depth, mask_index, target);
+                        }
+                        self.bind_level(gl, depth, target);
+                        draw_calls += self.finish_group(gl, view, &group, depth);
                         current.0 = UNKNOWN;
                     }
                     continue;
@@ -1000,6 +1012,51 @@ impl Gpu {
         // Clips clear the stencil buffer themselves.
         gl.clear(Gl::COLOR_BUFFER_BIT);
         true
+    }
+
+    /// Renders a group's arbitrary vector clip path into a temporary scratch level and multiplies
+    /// the group's buffer by its antialiased alpha (`ZERO, SRC_ALPHA`).
+    fn apply_group_mask(
+        &mut self,
+        gl: &Gl,
+        view: &View<'_>,
+        group: &OpenGroup,
+        depth: usize,
+        mask_index: usize,
+        target: Option<&WebGlFramebuffer>,
+    ) -> u32 {
+        let mask_depth = depth + 1;
+        gl.active_texture(Gl::TEXTURE0 + LAYER_UNIT);
+        if self
+            .scratch
+            .reserve(gl, mask_depth, [view.width, view.height], false)
+            .is_err()
+        {
+            return 0;
+        }
+        let [x, y, width, height] = group.area;
+        // 1. Draw the antialiased clip path in solid white into `scratch[mask_depth]`.
+        self.bind_level(gl, mask_depth + 1, target);
+        gl.disable(Gl::STENCIL_TEST);
+        gl.enable(Gl::SCISSOR_TEST);
+        gl.scissor(x, y, width, height);
+        gl.clear_color(0.0, 0.0, 0.0, 0.0);
+        gl.clear(Gl::COLOR_BUFFER_BIT);
+        view.apply(gl, &self.slug);
+        self.slug_instances.bind(gl, mask_index);
+        gl.draw_arrays_instanced(Gl::TRIANGLE_STRIP, 0, 4, 1);
+
+        // 2. Multiply `scratch[depth]` by the mask alpha (`dst = dst * src.a`).
+        let Some(mask_target) = self.scratch.get(mask_depth) else {
+            return 1;
+        };
+        self.bind_level(gl, depth + 1, target);
+        let [mw, mh] = mask_target.size();
+        let place = [0.0, (view.height - mh) as f32, mw as f32, mh as f32];
+        gl.blend_func(Gl::ZERO, Gl::SRC_ALPHA);
+        let calls = 1 + self.blit(gl, view, Some(mask_target), place, 1.0);
+        gl.blend_func(Gl::ONE, Gl::ONE_MINUS_SRC_ALPHA);
+        calls
     }
 
     /// Copies a scratch buffer to the bound framebuffer. Returns the number of draw calls.

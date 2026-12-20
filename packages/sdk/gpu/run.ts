@@ -76,7 +76,9 @@ try {
   }
   child.kill();
   // Browsers report misused WebGL calls here, and nowhere a page could see.
-  const messages = (await log).split('\n').filter((line) => line.includes(':CONSOLE'));
+  const messages = (await log)
+    .split('\n')
+    .filter((line) => line.includes(':CONSOLE') && !line.includes('chrome-extension://'));
   for (const message of messages) console.log(`FAIL ${message.trim()}`);
   const failures = checks.filter(({ error }) => error).length + messages.length;
   console.log(`${checks.length} checks, ${failures} failures`);

@@ -226,9 +226,13 @@ export interface PathOptions extends NodeOptions {
 
 /**
  * Container without a shape of its own. Below an `opacity` of 1, its children are drawn on top of
- * each other first and then fade as one picture, like SVG `<g opacity>`.
+ * each other first and then fade as one picture, like SVG `<g opacity>`. With a `clipPath`, every
+ * descendant is clipped to that local-space path.
  */
-export type GroupOptions = Omit<NodeOptions, 'fill' | 'stroke'>;
+export interface GroupOptions extends Omit<NodeOptions, 'fill' | 'stroke'> {
+  /** Optional local-space path that clips every descendant of this group. */
+  clipPath?: PathData;
+}
 
 /** Chosen by the caller, from 0 to 2^32 - 1. Unrelated to node IDs. */
 export type ImageId = number;

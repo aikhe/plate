@@ -30,6 +30,7 @@ struct Packed {
 struct Entry {
     fill: Option<Packed>,
     stroke: Option<Packed>,
+    clip: Option<Packed>,
     /// Gradient rows by [`PaintSlot`].
     rows: [Option<u32>; 2],
 }
@@ -145,6 +146,24 @@ impl GeometryCache {
             .any(|command| matches!(command, PathCmd::CubicTo(..)));
         let detail = if has_cubics { needed } else { f32::INFINITY };
         entry.fill = Some(Packed { shape, detail });
+        shape
+    }
+
+    /// Clip path outline, accurate at `scale` device pixels per local unit.
+    pub fn clip(&mut self, id: NodeId, path: &PathData, scale: f32) -> SlugShapeHandle {
+        let entry = self.entries.entry(id).or_default();
+        if let Some(packed) = entry.clip.filter(|packed| packed.detail >= scale) {
+            return packed.shape;
+        }
+        let needed = detail_for(scale);
+        let curves = path.to_quad_beziers(tolerance(path.bounds(), needed));
+        let shape = pack(&mut self.slug, &curves, path.fill_rule);
+        let has_cubics = path
+            .commands
+            .iter()
+            .any(|command| matches!(command, PathCmd::CubicTo(..)));
+        let detail = if has_cubics { needed } else { f32::INFINITY };
+        entry.clip = Some(Packed { shape, detail });
         shape
     }
 

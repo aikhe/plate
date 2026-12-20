@@ -109,7 +109,14 @@ export class BatchBuilder {
   }
 
   upsertGroup(id: NodeId, options: GroupOptions = {}): this {
-    return this.#upsert(Opcode.UpsertGroup, id, options, 0, []);
+    const clip = options.clipPath;
+    if (!clip) return this.#upsert(Opcode.UpsertGroup, id, options, 0, []);
+    const flags = NodeFlag.Clip | (clip.fillRule === 'evenodd' ? NodeFlag.EvenOdd : 0);
+    this.#upsert(Opcode.UpsertGroup, id, options, flags, clip.coordinates);
+    const at = this.#reserveOps(4 + Math.ceil(clip.commands.length / 4) * 4);
+    this.#ops.setUint32(at, clip.commands.length, true);
+    new Uint8Array(this.#ops.buffer).set(clip.commands, at + 4);
+    return this;
   }
 
   /** Moves a node. Does nothing if it does not exist. */

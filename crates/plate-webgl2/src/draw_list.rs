@@ -61,12 +61,16 @@ pub struct Batch {
     pub count: usize,
 }
 
-/// Drawn together at full opacity, and then faded as a whole.
+/// Drawn together at full opacity, and then masked and faded as a whole.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Group {
     pub opacity: f32,
     /// World area of everything in it, already cut to its clips.
     pub bounds: Aabb,
+    /// Optional Slug instance in [`DrawList::slug`] whose alpha masks this group's buffer.
+    pub clip_mask: Option<usize>,
+    /// True when the group has a clip path with no geometry, hiding all descendants.
+    pub clip_empty: bool,
 }
 
 /// Commands run in order. Groups may contain other groups.
@@ -257,7 +261,7 @@ impl DrawList {
             } else {
                 (resolved.group, resolved.group_opacity)
             };
-            self.enter_group(scene, group);
+            self.enter_group(scene, group, max_scale);
             let item = Item {
                 resolved,
                 opacity: opacity.min(1.0),
@@ -268,7 +272,7 @@ impl DrawList {
     }
 
     /// Closes and opens groups until `group` is the innermost open one.
-    fn enter_group(&mut self, scene: &Scene, group: Option<NodeId>) {
+    fn enter_group(&mut self, scene: &Scene, group: Option<NodeId>, max_scale: f32) {
         if self.open_groups.last().map(|open| open.id) == group {
             return;
         }
@@ -287,6 +291,7 @@ impl DrawList {
         }
         self.close_groups(kept);
         for group in missing.into_iter().rev() {
+            let (clip_mask, clip_empty) = self.pack_clip_mask(scene, group, max_scale);
             self.open_groups.push(OpenGroup {
                 id: group.id,
                 start: self.commands.len(),
@@ -295,12 +300,59 @@ impl DrawList {
             self.commands.push(DrawCommand::PushGroup(Group {
                 opacity: group.group_opacity.min(1.0),
                 bounds: Aabb::EMPTY,
+                clip_mask,
+                clip_empty,
             }));
         }
     }
 
+    /// Packs a group's arbitrary clip path as a solid white Slug instance, if it has one.
+    fn pack_clip_mask(
+        &mut self,
+        scene: &Scene,
+        group: &ResolvedNode,
+        max_scale: f32,
+    ) -> (Option<usize>, bool) {
+        let Some(clip_path) = scene.get(group.id).and_then(|node| node.clip_path.as_ref()) else {
+            return (None, false);
+        };
+        let world = &group.world;
+        let stretch = world.a.hypot(world.b).max(world.c.hypot(world.d));
+        let shape = self.cache.clip(group.id, clip_path, stretch * max_scale);
+        if shape.curve_count == 0 {
+            return (None, true);
+        }
+        self.curve_count += shape.curve_count;
+        let (fill_bounds, fill_shape) = encode_shape(&shape);
+        let corner = [
+            shape.bounds.min.x,
+            shape.bounds.min.y,
+            shape.bounds.min.x,
+            shape.bounds.min.y,
+        ];
+        let (fill, fill_code) =
+            encode_paint(Some(&Paint::Solid(Color::WHITE)), shape.bounds, |_| 0);
+        let (stroke, stroke_code) = encode_paint(None, shape.bounds, |_| 0);
+        let index = self.slug.len();
+        self.slug.push(SlugInstance {
+            matrix: matrix_of(world),
+            translate: [world.tx, world.ty],
+            opacity: 1.0,
+            fill_bounds,
+            stroke_bounds: corner,
+            fill,
+            stroke,
+            fill_shape,
+            stroke_shape: [0; 2],
+            position: 0,
+            fill_code,
+            stroke_code,
+        });
+        (Some(index), false)
+    }
+
     /// Closes the innermost groups until `kept` are left. Groups with a single item go away, since
-    /// the item can fade on its own.
+    /// the item can fade on its own — unless the group masks its children with a clip path.
     fn close_groups(&mut self, kept: usize) {
         while self.open_groups.len() > kept {
             let Some(OpenGroup { start, items, .. }) = self.open_groups.pop() else {
@@ -309,16 +361,19 @@ impl DrawList {
             let DrawCommand::PushGroup(group) = self.commands[start] else {
                 return;
             };
-            match items {
-                0 => self.commands.truncate(start),
-                1 => {
-                    self.commands.remove(start);
-                    self.fade_command(start, group.opacity);
-                    self.merge_batch(start);
-                }
-                _ => self.commands.push(DrawCommand::PopGroup),
+            let keep_group = group.clip_mask.is_some();
+            if group.clip_empty || items == 0 {
+                self.commands.truncate(start);
+                continue;
             }
-            if let (Some(outer), true) = (self.open_groups.last_mut(), items > 0) {
+            if items == 1 && !keep_group {
+                self.commands.remove(start);
+                self.fade_command(start, group.opacity);
+                self.merge_batch(start);
+            } else {
+                self.commands.push(DrawCommand::PopGroup);
+            }
+            if let Some(outer) = self.open_groups.last_mut() {
                 outer.items += 1;
                 let start = outer.start;
                 self.grow_group(start, group.bounds);
@@ -1164,5 +1219,26 @@ mod tests {
         assert_eq!(list.cache.epoch(), 1);
         assert!(list.cache.gradients.height() < row_limit);
         assert_eq!((list.slug.len(), list.cache.slug.curves.len()), (1, 6));
+    }
+
+    #[test]
+    fn clipped_groups_keep_their_mask_even_with_one_child() {
+        let mut scene = Scene::new();
+        let clip_path = PathData::ellipse(40.0, 40.0);
+        let group = scene.insert(SceneNode {
+            transform: Affine2D::translate(50.0, 50.0),
+            clip_path: Some(clip_path),
+            ..SceneNode::new(Shape::Group)
+        });
+        scene.insert(within(group, rect(-40.0, -40.0)));
+        let list = built(&mut scene);
+        assert_eq!(outline(&list), "1( 1 )");
+        match list.commands[0] {
+            DrawCommand::PushGroup(group) => {
+                assert!(group.clip_mask.is_some());
+                assert!(!group.clip_empty);
+            }
+            other => panic!("expected PushGroup, got {other:?}"),
+        }
     }
 }

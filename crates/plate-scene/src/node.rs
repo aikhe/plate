@@ -2,7 +2,7 @@ use std::f32::consts::SQRT_2;
 
 use plate_math::{Aabb, Affine2D, Vec2};
 
-use crate::{sdf, Paint, Shape, Stroke, StrokeCap, StrokeJoin, StrokePosition};
+use crate::{sdf, Paint, PathData, Shape, Stroke, StrokeCap, StrokeJoin, StrokePosition};
 
 /// Stable node handle. [`Scene::insert`](crate::Scene::insert) never hands out an ID the scene has
 /// seen before, so a stale handle cannot point at a different node.
@@ -29,6 +29,8 @@ pub struct SceneNode {
     pub shape: Shape,
     pub fill: Option<Paint>,
     pub stroke: Option<Stroke>,
+    /// Optional local-space path that clips this node's descendants.
+    pub clip_path: Option<PathData>,
 }
 
 impl SceneNode {
@@ -44,15 +46,17 @@ impl SceneNode {
             shape,
             fill: None,
             stroke: None,
+            clip_path: None,
         }
     }
 
-    /// Checks if everything in this node is drawn together before it fades, like SVG `<g opacity>`.
-    /// Other nodes pass their opacity on to each child instead.
+    /// Checks if everything in this node is drawn together before it fades, like SVG `<g opacity>`,
+    /// or masked by an arbitrary clip path. Other nodes pass their opacity on to each child instead.
     pub fn is_isolated(&self) -> bool {
-        matches!(self.shape, Shape::Frame { .. } | Shape::Group)
-            && self.opacity > 0.0
-            && self.opacity < 1.0
+        self.clip_path.is_some()
+            || matches!(self.shape, Shape::Frame { .. } | Shape::Group)
+                && self.opacity > 0.0
+                && self.opacity < 1.0
     }
 
     /// Checks if this is drawn curve by curve. All paths are, and so is every other shape with a

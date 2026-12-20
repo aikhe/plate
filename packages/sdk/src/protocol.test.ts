@@ -201,4 +201,16 @@ describe('BatchBuilder', () => {
     expect(batch.encode().ops).toHaveLength(12);
     expect(batch.encode().floats).toHaveLength(0);
   });
+
+  test('writes group clipPath with clip and even-odd flags', () => {
+    const { ops, floats } = encode((batch) =>
+      batch.upsertGroup(1, {
+        clipPath: parseSvgPath('M0 0 L10 0 L10 10 Z', 'evenodd'),
+      }),
+    );
+    expect(ops[0]).toBe(9);
+    expect(ops[1]).toBe(1 | 2 | 16);
+    expect(ops.slice(28)).toEqual([4, 0, 0, 0, 0, 1, 1, 4]);
+    expect(floats).toEqual([...IDENTITY, 1, 0, 0, 10, 0, 10, 10]);
+  });
 });

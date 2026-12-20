@@ -5,7 +5,7 @@ use std::ops::Range;
 
 use plate_math::{Aabb, Affine2D, Vec2};
 
-use crate::{sdf, NodeId, SceneNode, Shape, SpatialIndex, Stroke};
+use crate::{sdf, NodeId, PathData, SceneNode, Shape, SpatialIndex, Stroke};
 
 /// Retained scene graph.
 ///
@@ -118,14 +118,22 @@ impl Inherited {
 impl Source {
     fn new(entry: &Entry, parent: Option<usize>) -> Self {
         let node = &entry.node;
+        let frame_clip =
+            matches!(node.shape, Shape::Frame { clip: true, .. }).then(|| node.shape.bounds());
+        let path_clip = node.clip_path.as_ref().map(PathData::bounds);
+        let clip = match (frame_clip, path_clip) {
+            (Some(a), Some(b)) => Some(a.intersection(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        };
         Self {
             parent,
             transform: node.transform,
             opacity: node.opacity,
             is_isolated: node.is_isolated(),
             bounds: entry.local_bounds,
-            clip: matches!(node.shape, Shape::Frame { clip: true, .. })
-                .then(|| node.shape.bounds()),
+            clip,
             clip_bounds: Aabb::INFINITE,
         }
     }
@@ -272,8 +280,9 @@ impl Scene {
         if *old == node {
             return false;
         }
-        let outline_changed =
-            old.shape != node.shape || !same_outline(old.stroke.as_ref(), node.stroke.as_ref());
+        let outline_changed = old.shape != node.shape
+            || old.clip_path != node.clip_path
+            || !same_outline(old.stroke.as_ref(), node.stroke.as_ref());
         let structure_changed =
             old.parent != node.parent || old.z_order != node.z_order || old.visible != node.visible;
         let style_changed =
@@ -569,20 +578,29 @@ impl Scene {
     /// Checks a point against every clipping ancestor.
     fn inside_clips(&self, node: &ResolvedNode, world_point: Vec2) -> bool {
         std::iter::successors(node.clip, |id| self.resolved(*id)?.clip).all(|id| {
-            let inverse = self.resolved(id).and_then(|frame| frame.world.inverse());
-            let Shape::Frame {
-                width,
-                height,
-                radii,
-                ..
-            } = self.entries[&id].node.shape
-            else {
-                return true;
+            let inverse = self
+                .resolved(id)
+                .and_then(|clipper| clipper.world.inverse());
+            let Some(inverse) = inverse else {
+                return false;
             };
-            inverse.is_some_and(|inverse| {
-                let point = inverse.transform_point(world_point);
-                sdf::rounded_rect(point, width, height, radii) <= 0.0
-            })
+            let point = inverse.transform_point(world_point);
+            let clipper = &self.entries[&id].node;
+            let frame_ok = match clipper.shape {
+                Shape::Frame {
+                    width,
+                    height,
+                    radii,
+                    clip: true,
+                    ..
+                } => sdf::rounded_rect(point, width, height, radii) <= 0.0,
+                _ => true,
+            };
+            let path_ok = clipper
+                .clip_path
+                .as_ref()
+                .is_none_or(|path| path.contains(point));
+            frame_ok && path_ok
         })
     }
 
@@ -1533,5 +1551,61 @@ mod tests {
         assert!(scene.query_rect(corner).is_empty());
         let middle = Aabb::from_xywh(-5.0, 60.0, 10.0, 10.0);
         assert_eq!(scene.query_rect(middle), [diamond]);
+    }
+
+    #[test]
+    fn group_clip_paths_clip_hits_and_bounds() {
+        let mut scene = Scene::new();
+        // Donut clip path with even-odd hole in the center.
+        let mut ring = PathBuilder::new();
+        ring.move_to(v(0.0, 0.0))
+            .line_to(v(100.0, 0.0))
+            .line_to(v(100.0, 100.0))
+            .line_to(v(0.0, 100.0))
+            .close()
+            .move_to(v(30.0, 30.0))
+            .line_to(v(70.0, 30.0))
+            .line_to(v(70.0, 70.0))
+            .line_to(v(30.0, 70.0))
+            .close();
+        let clip_path = ring.fill_rule(FillRule::EvenOdd).build();
+
+        let group = scene.insert(SceneNode {
+            transform: Affine2D::translate(10.0, 20.0),
+            clip_path: Some(clip_path),
+            ..SceneNode::new(Shape::Group)
+        });
+        let child = scene.insert(SceneNode {
+            parent: Some(group),
+            ..rect_at(-50.0, -50.0, 200.0, 200.0)
+        });
+
+        // Bounds are clipped to the clip path's world AABB.
+        assert_eq!(
+            scene.resolved(child).unwrap().bounds,
+            Aabb::from_xywh(10.0, 20.0, 100.0, 100.0)
+        );
+        // Inside the outer ring hits.
+        assert_eq!(scene.hit_test(v(25.0, 35.0)), Some(child));
+        // Inside the even-odd hole misses.
+        assert_eq!(scene.hit_test(v(60.0, 70.0)), None);
+        // Outside the clip path misses.
+        assert_eq!(scene.hit_test(v(5.0, 25.0)), None);
+
+        // Nested clip path intersects with parent clip path.
+        let inner = scene.insert(SceneNode {
+            parent: Some(group),
+            clip_path: Some(PathData::rounded_rect(50.0, 50.0, [0.0; 4])),
+            ..SceneNode::new(Shape::Group)
+        });
+        let nested_child = scene.insert(SceneNode {
+            parent: Some(inner),
+            ..rect_at(0.0, 0.0, 100.0, 100.0)
+        });
+        assert_eq!(scene.hit_test(v(25.0, 35.0)), Some(nested_child));
+        // Inside outer ring, outside inner 50x50 clip -> falls through to `child`.
+        assert_eq!(scene.hit_test(v(90.0, 90.0)), Some(child));
+        // Inside outer hole (40..80, 50..90), even where inner 50x50 covers (40..60, 50..70) -> misses both.
+        assert_eq!(scene.hit_test(v(50.0, 60.0)), None);
     }
 }
